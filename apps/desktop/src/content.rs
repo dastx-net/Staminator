@@ -78,6 +78,13 @@ pub struct Exercise {
     pub text: String,
 }
 
+/// Result of publishing one independently atomic legacy phrase file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LegacyPhraseImport {
+    Imported(usize),
+    AlreadyPresent,
+}
+
 #[derive(Clone, Debug)]
 pub struct ContentCatalog {
     lesson_documents: Vec<(stamina_data::storage::LessonDocument, bool)>,
@@ -91,6 +98,8 @@ pub struct ContentCatalog {
     data_dir: Option<PathBuf>,
     lesson_diagnostics: String,
     user_phrase_root: Option<PathBuf>,
+    loaded_phrase_batches: std::collections::HashSet<PathBuf>,
+    direct_phrase_counts: [usize; 2],
     english_lessons: Vec<Exercise>,
     russian_phrases: Vec<Exercise>,
     english_phrases: Vec<Exercise>,
@@ -186,6 +195,8 @@ impl ContentCatalog {
             data_dir: Some(data_dir.to_owned()),
             lesson_diagnostics: String::new(),
             user_phrase_root: None,
+            loaded_phrase_batches: Default::default(),
+            direct_phrase_counts: [russian_phrases.len(), english_phrases.len()],
             russian_lessons,
             english_lessons,
             russian_phrases,
@@ -211,6 +222,8 @@ impl ContentCatalog {
             data_dir: None,
             lesson_diagnostics: String::new(),
             user_phrase_root: None,
+            loaded_phrase_batches: Default::default(),
+            direct_phrase_counts: [0; 2],
             russian_lessons: vec![
                 Exercise {
                     name: "RU home row".into(),
@@ -272,6 +285,8 @@ impl ContentCatalog {
             data_dir: None,
             lesson_diagnostics: String::new(),
             user_phrase_root: None,
+            loaded_phrase_batches: Default::default(),
+            direct_phrase_counts: [0; 2],
             russian_lessons: Vec::new(),
             english_lessons: Vec::new(),
             russian_phrases: Vec::new(),
@@ -520,6 +535,130 @@ impl ContentCatalog {
         }
     }
 
+    /// Destination for user phrase batches, when configured.
+    pub(crate) fn user_phrase_root(&self) -> Option<&std::path::Path> {
+        self.user_phrase_root.as_deref()
+    }
+
+    /// Publish one selected phrase file as an independent, atomic batch.
+    ///
+    /// The caller supplies nonempty individual lines; this does not implement
+    /// Stamina's sentence indexing. `identity` must identify the source and
+    /// its contents. A committed identity is never silently replaced.
+    pub fn import_legacy_phrases(
+        &mut self,
+        language: ContentLanguage,
+        identity: &str,
+        phrases: &[String],
+    ) -> std::io::Result<LegacyPhraseImport> {
+        use std::{
+            fs,
+            io::{self, Write},
+            sync::atomic::{AtomicU64, Ordering},
+        };
+
+        let language_name = match language {
+            ContentLanguage::Russian => "ru",
+            ContentLanguage::English => "en",
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "unsupported phrase language",
+                ));
+            }
+        };
+        if identity.len() != 64 || !identity.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid import identity",
+            ));
+        }
+        if phrases.is_empty()
+            || phrases
+                .iter()
+                .any(|p| p.trim().is_empty() || p.contains(['\r', '\n']))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid phrase batch",
+            ));
+        }
+        let root = self.user_phrase_root.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                localization::tr("content.user_data_unavailable"),
+            )
+        })?;
+        let language_dir = root.join(language_name);
+        fs::create_dir_all(&language_dir)?;
+        let destination = language_dir.join(format!(
+            "batch-legacy-{}.txt",
+            identity.to_ascii_lowercase()
+        ));
+        let mut bytes = Vec::new();
+        for phrase in phrases {
+            writeln!(&mut bytes, "{}", phrase.trim())?;
+        }
+        static NEXT_IMPORT: AtomicU64 = AtomicU64::new(0);
+        let temp = loop {
+            let id = NEXT_IMPORT.fetch_add(1, Ordering::Relaxed);
+            let candidate =
+                language_dir.join(format!(".legacy-{}-{id:016}.tmp", std::process::id()));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(mut file) => {
+                    let result = file.write_all(&bytes).and_then(|()| file.sync_all());
+                    drop(file);
+                    if let Err(error) = result {
+                        let _ = fs::remove_file(&candidate);
+                        return Err(error);
+                    }
+                    break candidate;
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        };
+        let published = fs::hard_link(&temp, &destination);
+        let _ = fs::remove_file(temp);
+        let outcome = match published {
+            Ok(()) => LegacyPhraseImport::Imported(phrases.len()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if fs::read(&destination)? == bytes {
+                    LegacyPhraseImport::AlreadyPresent
+                } else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "import identity conflicts with existing data",
+                    ));
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        // Another process may have imported this batch after this catalog was
+        // loaded. Add it once here as well as when this process creates it.
+        if self.loaded_phrase_batches.insert(destination) {
+            let (target, count) = match language {
+                ContentLanguage::Russian => {
+                    (&mut self.russian_phrases, &mut self.direct_phrase_counts[0])
+                }
+                ContentLanguage::English => {
+                    (&mut self.english_phrases, &mut self.direct_phrase_counts[1])
+                }
+                _ => unreachable!(),
+            };
+            remove_matching_direct_phrases(target, count, phrases.iter().map(|p| p.trim()));
+            target.extend(phrases.iter().map(|phrase| Exercise {
+                name: phrase.trim().to_owned(),
+                text: phrase_segment(phrase),
+            }));
+        }
+        Ok(outcome)
+    }
+
     /// Persist one UTF-8 phrase batch and publish it atomically. Returns the
     /// number of phrases written. Empty or multiline entries reject the batch.
     pub fn add_user_phrases(
@@ -567,7 +706,7 @@ impl ContentCatalog {
         use std::io::Write;
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT_BATCH: AtomicU64 = AtomicU64::new(0);
-        loop {
+        let published_path = loop {
             let id = NEXT_BATCH.fetch_add(1, Ordering::Relaxed);
             let stem = format!("{}-{id:016}", std::process::id());
             let target_path = language_dir.join(format!("batch-{stem}.txt"));
@@ -591,11 +730,12 @@ impl ContentCatalog {
             drop(file);
             let _ = std::fs::remove_file(&temporary_path);
             match result {
-                Ok(()) => break,
+                Ok(()) => break target_path,
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error),
             }
-        }
+        };
+        self.loaded_phrase_batches.insert(published_path);
         let target = match language {
             ContentLanguage::Russian => &mut self.russian_phrases,
             ContentLanguage::English => &mut self.english_phrases,
@@ -612,9 +752,10 @@ impl ContentCatalog {
         let Some(root) = &self.user_phrase_root else {
             return;
         };
-        for (language, target) in [
-            ("ru", &mut self.russian_phrases),
-            ("en", &mut self.english_phrases),
+        let [ru_count, en_count] = &mut self.direct_phrase_counts;
+        for (language, target, direct_count) in [
+            ("ru", &mut self.russian_phrases, ru_count),
+            ("en", &mut self.english_phrases, en_count),
         ] {
             let dir = root.join(language);
             let Ok(entries) = std::fs::read_dir(dir) else {
@@ -631,9 +772,25 @@ impl ContentCatalog {
                 .collect();
             paths.sort();
             for path in paths {
-                let Ok(text) = std::fs::read_to_string(path) else {
+                if self.loaded_phrase_batches.contains(&path) {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(&path) else {
                     continue;
                 };
+                if path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("batch-legacy-"))
+                {
+                    remove_matching_direct_phrases(
+                        target,
+                        direct_count,
+                        text.lines()
+                            .filter(|line| !line.trim().is_empty())
+                            .map(str::trim),
+                    );
+                }
+                self.loaded_phrase_batches.insert(path);
                 for line in text.lines().filter(|line| !line.trim().is_empty()) {
                     target.push(Exercise {
                         name: line.to_owned(),
@@ -786,6 +943,24 @@ fn phrase_segment(line: &str) -> String {
     format!("{} ", trimmed[..end].trim_end())
 }
 
+/// Imported copies replace only an identical directly loaded source in the
+/// in-memory catalog. Both files remain intact; explicit further copies remain.
+fn remove_matching_direct_phrases<'a>(
+    target: &mut Vec<Exercise>,
+    direct_count: &mut usize,
+    incoming: impl Iterator<Item = &'a str>,
+) {
+    if *direct_count != 0
+        && target[..*direct_count]
+            .iter()
+            .map(|entry| entry.name.trim())
+            .eq(incoming)
+    {
+        target.drain(..*direct_count);
+        *direct_count = 0;
+    }
+}
+
 fn user_data_dir() -> Option<PathBuf> {
     std::env::var_os("APPDATA")
         .map(PathBuf::from)
@@ -796,8 +971,8 @@ fn user_data_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ContentCatalog, ContentLanguage, Exercise, load_lessons, load_phrases, phrase_segment,
-        read_caps,
+        ContentCatalog, ContentLanguage, Exercise, LegacyPhraseImport, load_lessons, load_phrases,
+        phrase_segment, read_caps,
     };
 
     #[test]
@@ -896,6 +1071,276 @@ mod tests {
             catalog.phrases(ContentLanguage::Russian)[0].text,
             "Привет! "
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_phrase_batch_is_atomic_idempotent_and_persists() {
+        let root = temp_file("legacy-phrases");
+        let mut catalog = ContentCatalog::fixture_empty();
+        catalog.set_phrase_root(root.clone());
+        let identity = "ab".repeat(32);
+        let phrases = vec![" Привет! ".into(), "Пока.".into()];
+        assert_eq!(
+            catalog
+                .import_legacy_phrases(ContentLanguage::Russian, &identity, &phrases)
+                .unwrap(),
+            LegacyPhraseImport::Imported(2)
+        );
+        assert_eq!(
+            catalog
+                .import_legacy_phrases(ContentLanguage::Russian, &identity, &phrases)
+                .unwrap(),
+            LegacyPhraseImport::AlreadyPresent
+        );
+        assert_eq!(catalog.phrases(ContentLanguage::Russian).len(), 2);
+        let error = catalog
+            .import_legacy_phrases(
+                ContentLanguage::Russian,
+                &identity,
+                &["Другой текст".into()],
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(catalog.phrases(ContentLanguage::Russian).len(), 2);
+        let mut reopened = ContentCatalog::fixture_empty();
+        reopened.set_phrase_root(root.clone());
+        assert_eq!(
+            reopened.phrases(ContentLanguage::Russian),
+            catalog.phrases(ContentLanguage::Russian)
+        );
+        assert_eq!(fs::read_dir(root.join("ru")).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_phrase_batch_notices_import_from_another_catalog_once() {
+        let root = temp_file("legacy-phrases-concurrent");
+        let mut first = ContentCatalog::fixture_empty();
+        let mut second = ContentCatalog::fixture_empty();
+        first.set_phrase_root(root.clone());
+        second.set_phrase_root(root.clone());
+        let identity = "de".repeat(32);
+        let phrases = vec!["Hello.".into()];
+        assert_eq!(
+            first
+                .import_legacy_phrases(ContentLanguage::English, &identity, &phrases)
+                .unwrap(),
+            LegacyPhraseImport::Imported(1)
+        );
+        assert_eq!(
+            second
+                .import_legacy_phrases(ContentLanguage::English, &identity, &phrases)
+                .unwrap(),
+            LegacyPhraseImport::AlreadyPresent
+        );
+        assert_eq!(second.phrases(ContentLanguage::English).len(), 1);
+        second.refresh_user_phrases();
+        assert_eq!(second.phrases(ContentLanguage::English).len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn imported_legacy_batch_replaces_identical_direct_source_only_in_memory() {
+        let root = temp_file("legacy-phrase-direct");
+        let data = root.join("data");
+        let phrases = root.join("phrases");
+        fs::create_dir_all(&data).unwrap();
+        let original = data.join("phrases.en");
+        fs::write(&original, " Hello! \r\nWorld.\r\n").unwrap();
+        let mut catalog = ContentCatalog::load_from(&data);
+        catalog.set_phrase_root(phrases.clone());
+        let id = "ab".repeat(32);
+        let lines = vec!["Hello!".into(), "World.".into()];
+        assert_eq!(catalog.phrases(ContentLanguage::English).len(), 2);
+        catalog
+            .import_legacy_phrases(ContentLanguage::English, &id, &lines)
+            .unwrap();
+        assert_eq!(catalog.phrases(ContentLanguage::English).len(), 2);
+        catalog.refresh_user_phrases();
+        assert_eq!(catalog.phrases(ContentLanguage::English).len(), 2);
+        let mut reopened = ContentCatalog::load_from(&data);
+        reopened.set_phrase_root(phrases.clone());
+        assert_eq!(reopened.phrases(ContentLanguage::English).len(), 2);
+        assert_eq!(
+            fs::read_to_string(&original).unwrap(),
+            " Hello! \r\nWorld.\r\n"
+        );
+        assert_eq!(fs::read_dir(phrases.join("en")).unwrap().count(), 1);
+        // An explicitly requested second copy remains visible as a second copy.
+        catalog
+            .import_legacy_phrases(ContentLanguage::English, &"cd".repeat(32), &lines)
+            .unwrap();
+        assert_eq!(catalog.phrases(ContentLanguage::English).len(), 4);
+        let mut reopened = ContentCatalog::load_from(&data);
+        reopened.set_phrase_root(phrases.clone());
+        assert_eq!(reopened.phrases(ContentLanguage::English).len(), 4);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn different_imported_phrase_batch_does_not_hide_direct_source() {
+        let root = temp_file("legacy-phrase-different");
+        let data = root.join("data");
+        let phrases = root.join("phrases");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("phrases.ru"), "Первая.\n").unwrap();
+        let mut catalog = ContentCatalog::load_from(&data);
+        catalog.set_phrase_root(phrases.clone());
+        catalog
+            .import_legacy_phrases(
+                ContentLanguage::Russian,
+                &"34".repeat(32),
+                &["Вторая.".into()],
+            )
+            .unwrap();
+        assert_eq!(
+            catalog
+                .phrases(ContentLanguage::Russian)
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Первая.", "Вторая."]
+        );
+        let mut reopened = ContentCatalog::load_from(&data);
+        reopened.set_phrase_root(phrases.clone());
+        assert_eq!(reopened.phrases(ContentLanguage::Russian).len(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_phrase_batch_rejects_bad_input_without_creating_files() {
+        let root = temp_file("legacy-phrase-bad");
+        let mut catalog = ContentCatalog::fixture_empty();
+        catalog.set_phrase_root(root.clone());
+        let id = "c".repeat(64);
+        assert!(
+            catalog
+                .import_legacy_phrases(ContentLanguage::Spanish, &id, &["hola".into()])
+                .is_err()
+        );
+        assert!(
+            catalog
+                .import_legacy_phrases(ContentLanguage::English, "../bad", &["hello".into()])
+                .is_err()
+        );
+        assert!(
+            catalog
+                .import_legacy_phrases(ContentLanguage::English, &id, &[])
+                .is_err()
+        );
+        assert!(
+            catalog
+                .import_legacy_phrases(ContentLanguage::English, &id, &["a\nb".into()])
+                .is_err()
+        );
+        assert!(!root.exists());
+        assert!(catalog.phrases(ContentLanguage::English).is_empty());
+    }
+
+    #[test]
+    fn legacy_phrase_import_can_retry_after_destination_directory_is_repaired() {
+        let root = temp_file("legacy-phrases-retry");
+        fs::create_dir_all(&root).unwrap();
+        // A regular file at the language directory prevents publication.
+        let blocked = root.join("en");
+        fs::write(&blocked, b"keep").unwrap();
+        let mut catalog = ContentCatalog::fixture_empty();
+        catalog.set_phrase_root(root.clone());
+        let identity = "bd".repeat(32);
+        let phrases = vec!["Hello!".into()];
+        assert!(
+            catalog
+                .import_legacy_phrases(ContentLanguage::English, &identity, &phrases)
+                .is_err()
+        );
+        assert!(catalog.phrases(ContentLanguage::English).is_empty());
+        assert_eq!(fs::read(&blocked).unwrap(), b"keep");
+        fs::remove_file(&blocked).unwrap();
+        assert_eq!(
+            catalog
+                .import_legacy_phrases(ContentLanguage::English, &identity, &phrases)
+                .unwrap(),
+            LegacyPhraseImport::Imported(1)
+        );
+        assert_eq!(catalog.phrases(ContentLanguage::English).len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_phrase_conflict_preserves_existing_batch_and_removes_temporary_file() {
+        let root = temp_file("legacy-phrase-conflict");
+        let language_dir = root.join("ru");
+        fs::create_dir_all(&language_dir).unwrap();
+        let identity = "cd".repeat(32);
+        let destination = language_dir.join(format!("batch-legacy-{identity}.txt"));
+        fs::write(&destination, "Сохранить!\n").unwrap();
+        let mut catalog = ContentCatalog::fixture_empty();
+        catalog.set_phrase_root(root.clone());
+        assert_eq!(catalog.phrases(ContentLanguage::Russian).len(), 1);
+        assert_eq!(
+            catalog
+                .import_legacy_phrases(ContentLanguage::Russian, &identity, &["Другое!".into()])
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "Сохранить!\n");
+        assert_eq!(fs::read_dir(&language_dir).unwrap().count(), 1);
+        assert_eq!(catalog.phrases(ContentLanguage::Russian).len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unreadable_phrase_batch_can_be_reloaded_after_repair() {
+        let root = temp_file("legacy-phrase-reload");
+        let language_dir = root.join("en");
+        fs::create_dir_all(&language_dir).unwrap();
+        let destination = language_dir.join(format!("batch-legacy-{}.txt", "ef".repeat(32)));
+        fs::write(&destination, [0xff]).unwrap();
+        let mut catalog = ContentCatalog::fixture_empty();
+        catalog.set_phrase_root(root.clone());
+        assert!(catalog.phrases(ContentLanguage::English).is_empty());
+        fs::write(&destination, "Repaired.\n").unwrap();
+        catalog.refresh_user_phrases();
+        assert_eq!(
+            catalog.phrases(ContentLanguage::English)[0].text,
+            "Repaired. "
+        );
+        catalog.refresh_user_phrases();
+        assert_eq!(catalog.phrases(ContentLanguage::English).len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn phrase_batch_identity_is_case_insensitive_and_scoped_to_language() {
+        let root = temp_file("legacy-phrase-identity");
+        let mut catalog = ContentCatalog::fixture_empty();
+        catalog.set_phrase_root(root.clone());
+        let lower = "ac".repeat(32);
+        let upper = lower.to_ascii_uppercase();
+        assert_eq!(
+            catalog
+                .import_legacy_phrases(ContentLanguage::Russian, &lower, &["Привет.".into()])
+                .unwrap(),
+            LegacyPhraseImport::Imported(1)
+        );
+        assert_eq!(
+            catalog
+                .import_legacy_phrases(ContentLanguage::Russian, &upper, &["Привет.".into()])
+                .unwrap(),
+            LegacyPhraseImport::AlreadyPresent
+        );
+        assert_eq!(
+            catalog
+                .import_legacy_phrases(ContentLanguage::English, &upper, &["Hello.".into()])
+                .unwrap(),
+            LegacyPhraseImport::Imported(1)
+        );
+        let mut reopened = ContentCatalog::fixture_empty();
+        reopened.set_phrase_root(root.clone());
+        assert_eq!(reopened.phrases(ContentLanguage::Russian).len(), 1);
+        assert_eq!(reopened.phrases(ContentLanguage::English).len(), 1);
         fs::remove_dir_all(root).unwrap();
     }
 

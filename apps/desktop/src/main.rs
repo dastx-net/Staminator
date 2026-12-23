@@ -10,6 +10,10 @@ mod keyboard;
 mod keyboard_editor;
 mod keyboard_manager;
 mod keyboard_settings;
+mod legacy_hash;
+mod legacy_import;
+mod legacy_import_view;
+mod legacy_media;
 mod lesson_generator;
 mod localization;
 mod progress_view;
@@ -188,15 +192,6 @@ fn background_mode(mode: user_store::BackgroundPlacement) -> &'static str {
 
 fn localized_error(key: &str, error: impl std::fmt::Display) -> String {
     localization::format(key, &FormatArgs::new().insert("error", error))
-}
-
-fn filtered_profiles(profiles: &[user_store::Profile], query: &str) -> Vec<(String, String)> {
-    let query = query.trim().to_lowercase();
-    profiles
-        .iter()
-        .filter(|profile| query.is_empty() || profile.name.to_lowercase().contains(&query))
-        .map(|profile| (profile.id.clone(), profile.name.clone()))
-        .collect()
 }
 
 fn keyboard_setting_path() -> Option<PathBuf> {
@@ -416,9 +411,19 @@ impl TrainingMode {
     }
 }
 
+type MediaScan = (
+    u64,
+    PathBuf,
+    Option<legacy_import_view::Encoding>,
+    Arc<std::sync::atomic::AtomicBool>,
+    std::sync::mpsc::Receiver<std::io::Result<legacy_media::MediaPreview>>,
+);
+
 struct StaminatorApp {
     play_sound: fn(SoundEvent),
     sound_effects: Option<sound::SoundEffects>,
+    goodbye_pending: Option<std::sync::mpsc::Receiver<()>>,
+    goodbye_finished: bool,
     sound_profile_id: String,
     music: Option<MusicService>,
     music_profile_id: String,
@@ -466,8 +471,16 @@ struct StaminatorApp {
     users: UserStore,
     profiles_open: bool,
     profile_management_open: bool,
+    legacy_import_view: legacy_import_view::ImportView,
+    legacy_import_preview: Option<legacy_import::Preview>,
+    legacy_media_preview: Option<legacy_media::MediaPreview>,
+    media_scan_generation: u64,
+    media_scan: Option<MediaScan>,
+    media_commit: Option<(
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::mpsc::Receiver<legacy_media::BatchImportReport>,
+    )>,
     profile_management_target: String,
-    profile_filter: String,
     profile_delete_confirmation: Option<(String, String)>,
     progress_open: bool,
     profile_name_input: String,
@@ -922,6 +935,7 @@ impl StaminatorApp {
         app.music_available = true;
         app.sync_profile_training();
         app.restore_external_text();
+        app.play_event(SoundEvent::Hello);
         app
     }
 
@@ -937,6 +951,8 @@ impl StaminatorApp {
         Self {
             play_sound,
             sound_effects: None,
+            goodbye_pending: None,
+            goodbye_finished: false,
             sound_profile_id: String::new(),
             music: None,
             music_profile_id: String::new(),
@@ -1001,8 +1017,13 @@ impl StaminatorApp {
             users,
             profiles_open: false,
             profile_management_open: false,
+            legacy_import_view: legacy_import_view::ImportView::default(),
+            legacy_import_preview: None,
+            legacy_media_preview: None,
+            media_scan_generation: 0,
+            media_scan: None,
+            media_commit: None,
             profile_management_target: String::new(),
-            profile_filter: String::new(),
             profile_delete_confirmation: None,
             progress_open: false,
             profile_name_input: String::new(),
@@ -1032,8 +1053,16 @@ impl StaminatorApp {
             AudioResources::new(root)
         };
         let result = resources.ensure_directories().and_then(|()| {
+            let mut sound_count = AudioResources::files(&resources.sounds())?.len();
+            for name in ["Start", "Good", "Bad", "Laugh", "Hello", "Bye"] {
+                match AudioResources::files(&resources.sounds().join(name)) {
+                    Ok(files) => sound_count += files.len(),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
             Ok((
-                AudioResources::files(&resources.sounds())?.len(),
+                sound_count,
                 AudioResources::files(&resources.music())?.len(),
             ))
         });
@@ -1097,7 +1126,7 @@ impl StaminatorApp {
         }
     }
 
-    fn play_event(&mut self, event: SoundEvent) {
+    fn ensure_sound_effects(&mut self) {
         let profile_id = self.users.active_profile_id().to_owned();
         if self.sound_effects.is_none() || self.sound_profile_id != profile_id {
             let settings = match self.users.audio_settings() {
@@ -1116,6 +1145,10 @@ impl StaminatorApp {
             self.sound_effects = Some(effects);
             self.sound_profile_id = profile_id;
         }
+    }
+
+    fn play_event(&mut self, event: SoundEvent) {
+        self.ensure_sound_effects();
         if let Some(effects) = &mut self.sound_effects {
             if let Some(error) = effects.try_error() {
                 self.audio_error = error;
@@ -1225,6 +1258,32 @@ impl StaminatorApp {
                     .parent()
                     .unwrap_or_else(|| std::path::Path::new(".")),
             )
+        }
+    }
+
+    fn legacy_media_background_directory(&self) -> PathBuf {
+        #[cfg(test)]
+        {
+            self.users.keyboard_directory().join("Backgrounds")
+        }
+        #[cfg(not(test))]
+        {
+            background::directory()
+        }
+    }
+
+    fn legacy_media_destination(&self, kind: legacy_media::MediaKind) -> PathBuf {
+        let audio = self.audio_resource_paths();
+        match kind {
+            legacy_media::MediaKind::Music => audio.music(),
+            legacy_media::MediaKind::ErrorSound => audio.sounds(),
+            legacy_media::MediaKind::StartSound => audio.sounds().join("Start"),
+            legacy_media::MediaKind::GoodSound => audio.sounds().join("Good"),
+            legacy_media::MediaKind::BadSound => audio.sounds().join("Bad"),
+            legacy_media::MediaKind::LaughSound => audio.sounds().join("Laugh"),
+            legacy_media::MediaKind::HelloSound => audio.sounds().join("Hello"),
+            legacy_media::MediaKind::ByeSound => audio.sounds().join("Bye"),
+            legacy_media::MediaKind::Background => self.legacy_media_background_directory(),
         }
     }
 
@@ -1815,6 +1874,7 @@ impl StaminatorApp {
             self.last_result = Some(session.stop(now));
             self.result_open = true;
         }
+        self.play_result_sound();
     }
 
     fn check_time_limit(&mut self, now: u64) {
@@ -1836,6 +1896,40 @@ impl StaminatorApp {
             .is_some_and(|s| s.remaining_chars() == 0);
         self.result_title = self.session_result_title();
         self.result_open = true;
+        self.play_result_sound();
+    }
+
+    fn play_result_sound(&mut self) {
+        let Some(stats) = &self.last_result else {
+            return;
+        };
+        let layout = if self.english_layout {
+            "layout.en"
+        } else {
+            "layout.ru"
+        };
+        let previous = self
+            .users
+            .active_records()
+            .iter()
+            .rev()
+            .find(|record| record.layout == layout && record.cpm > 0.0)
+            .map(|record| record.cpm as i128)
+            .unwrap_or(0);
+        let speed = i128::from(stats.cpm);
+        let difference = if previous == 0 {
+            speed
+        } else {
+            (speed - previous) * 100 / previous
+        };
+        let event = if difference > 1 {
+            SoundEvent::Good
+        } else if difference >= -1 || self.selected_mode != TrainingMode::ExternalText {
+            SoundEvent::Laugh
+        } else {
+            SoundEvent::Bad
+        };
+        self.play_event(event);
     }
 
     fn accept_result(&mut self) -> bool {
@@ -2030,6 +2124,7 @@ impl StaminatorApp {
             || self.chooser_open
             || self.profiles_open
             || self.profile_management_open
+            || self.legacy_import_view.open
             || self.profile_delete_confirmation.is_some()
             || self.lesson_editor.is_some()
             || self.phrase_editor.is_some()
@@ -2582,6 +2677,613 @@ impl StaminatorApp {
         Ok(())
     }
 
+    fn poll_legacy_media_commit(&mut self, ctx: &egui::Context) {
+        if !self.legacy_import_view.open
+            && let Some((cancelled, _)) = &self.media_commit
+        {
+            cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let Some((_, receiver)) = self.media_commit.as_ref() else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(report) => {
+                self.media_commit = None;
+                self.legacy_import_view.loading = false;
+                self.legacy_import_view.committing = false;
+                let mut imported = 0usize;
+                let mut skipped = 0usize;
+                let mut failed = 0usize;
+                let mut refresh_audio = false;
+                let mut refresh_background = false;
+                let mut lines = Vec::new();
+                for entry in &report.entries {
+                    match &entry.outcome {
+                        Ok(legacy_media::ImportOutcome::Imported(_)) => {
+                            imported += 1;
+                            refresh_audio |= entry.kind != legacy_media::MediaKind::Background;
+                            refresh_background |= entry.kind == legacy_media::MediaKind::Background;
+                        }
+                        Ok(legacy_media::ImportOutcome::Skipped) => {
+                            skipped += 1;
+                            refresh_audio |= entry.kind != legacy_media::MediaKind::Background;
+                            refresh_background |= entry.kind == legacy_media::MediaKind::Background;
+                            lines.push(localization::format(
+                                "stamina_media.skipped",
+                                &FormatArgs::new().insert("path", entry.source.display()),
+                            ));
+                        }
+                        Err(error) => {
+                            failed += 1;
+                            let reason = if error.kind == std::io::ErrorKind::InvalidData {
+                                localization::tr("stamina_media.source_invalid")
+                            } else {
+                                error.message.clone()
+                            };
+                            lines.push(localization::format(
+                                "stamina_media.error",
+                                &FormatArgs::new()
+                                    .insert("path", entry.source.display())
+                                    .insert("error", reason),
+                            ));
+                        }
+                    }
+                }
+                lines.push(localization::format(
+                    "stamina_media.summary",
+                    &FormatArgs::new()
+                        .insert("imported", imported)
+                        .insert("skipped", skipped)
+                        .insert("failed", failed),
+                ));
+                if report.cancelled {
+                    lines.push(localization::tr("stamina_media.cancelled_partial"));
+                }
+                if refresh_audio {
+                    self.refresh_audio_counts();
+                    if !self.audio_error.is_empty() {
+                        lines.push(self.audio_error.clone());
+                    }
+                }
+                if refresh_background {
+                    self.background_files =
+                        background::images_in(&self.legacy_media_background_directory());
+                }
+                if !lines.is_empty() {
+                    if !self.legacy_import_view.result.is_empty() {
+                        self.legacy_import_view.result.push('\n');
+                    }
+                    self.legacy_import_view.result.push_str(&lines.join("\n"));
+                }
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(30))
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.media_commit = None;
+                self.legacy_import_view.loading = false;
+                self.legacy_import_view.committing = false;
+                self.legacy_import_view
+                    .result
+                    .push_str(&localization::tr("stamina_media.worker_failed"));
+            }
+        }
+    }
+
+    fn poll_legacy_media_scan(&mut self, ctx: &egui::Context) {
+        let current_path = self.legacy_import_view.directory.clone();
+        let current_encoding = self.legacy_import_view.encoding;
+        if !self.legacy_import_view.open {
+            if self.media_scan.is_some() {
+                self.media_scan_generation = self.media_scan_generation.wrapping_add(1);
+                if let Some((_, _, _, cancelled, _)) = &self.media_scan {
+                    cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                self.media_scan = None;
+                if !self.legacy_import_view.committing {
+                    self.legacy_import_view.loading = false;
+                }
+            }
+            return;
+        }
+        let Some((generation, path, encoding, cancelled, receiver)) = self.media_scan.as_ref()
+        else {
+            return;
+        };
+        let generation = *generation;
+        let path = path.clone();
+        let encoding = *encoding;
+        let received = receiver.try_recv();
+        if !legacy_import_view::scan_result_is_current(
+            self.legacy_import_view.open,
+            generation,
+            self.media_scan_generation,
+            &path,
+            current_path.as_deref(),
+            encoding,
+            current_encoding,
+        ) {
+            cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.media_scan = None;
+            self.legacy_import_view.loading = false;
+            return;
+        }
+        match received {
+            Ok(result) => {
+                self.media_scan = None;
+                self.legacy_import_view.loading = false;
+                if !legacy_import_view::scan_result_is_current(
+                    self.legacy_import_view.open,
+                    generation,
+                    self.media_scan_generation,
+                    &path,
+                    self.legacy_import_view.directory.as_deref(),
+                    encoding,
+                    self.legacy_import_view.encoding,
+                ) {
+                    return;
+                }
+                match result {
+                    Ok(preview) => {
+                        self.legacy_import_view.media = preview
+                            .files
+                            .iter()
+                            .map(|file| {
+                                let dest = self
+                                    .legacy_media_destination(file.kind)
+                                    .join(file.destination_name());
+                                let conflict = dest.exists();
+                                legacy_import_view::MediaItem {
+                                    kind: file.kind,
+                                    item: legacy_import_view::ImportItem {
+                                        label: file
+                                            .source
+                                            .file_name()
+                                            .unwrap_or_default()
+                                            .to_string_lossy()
+                                            .into_owned(),
+                                        details: localization::format(
+                                            "stamina_media.size",
+                                            &FormatArgs::new().insert("size", file.size),
+                                        ) + &if conflict {
+                                            localization::tr("stamina_import.name_conflict")
+                                        } else {
+                                            String::new()
+                                        },
+                                        selected: true,
+                                    },
+                                }
+                            })
+                            .collect();
+                        for issue in &preview.issues {
+                            let key = match issue.reason {
+                                legacy_media::MediaIssueReason::Read => "stamina_import.read_error",
+                                legacy_media::MediaIssueReason::Invalid => "stamina_media.invalid",
+                                legacy_media::MediaIssueReason::Unsupported => {
+                                    "stamina_media.unsupported"
+                                }
+                                legacy_media::MediaIssueReason::SymbolicLink => {
+                                    "stamina_media.symlink"
+                                }
+                                legacy_media::MediaIssueReason::NotDirectory => {
+                                    "stamina_media.not_directory"
+                                }
+                            };
+                            self.legacy_import_view.notices.push(localization::format(
+                                "stamina_media.issue",
+                                &FormatArgs::new()
+                                    .insert("path", issue.path.display())
+                                    .insert("error", localization::tr(key)),
+                            ));
+                        }
+                        self.legacy_media_preview = Some(preview);
+                    }
+                    Err(error) => {
+                        let reason = if error.kind() == std::io::ErrorKind::InvalidData {
+                            localization::tr("stamina_media.invalid")
+                        } else {
+                            error.to_string()
+                        };
+                        self.legacy_import_view.notices.push(localization::format(
+                            "stamina_media.issue",
+                            &FormatArgs::new()
+                                .insert("path", path.display())
+                                .insert("error", reason),
+                        ));
+                    }
+                }
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(30))
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.media_scan = None;
+                self.legacy_import_view.loading = false;
+            }
+        }
+    }
+
+    fn show_stamina_import(&mut self, ctx: &egui::Context) {
+        use legacy_import_view::{Action, Conflict, Encoding, ImportItem};
+        let action = self.legacy_import_view.show(ctx);
+        match action {
+            Action::None => {}
+            Action::ChooseDirectory => {
+                if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                    self.legacy_import_view.clear_preview();
+                    self.legacy_import_preview = None;
+                    self.legacy_media_preview = None;
+                    self.legacy_import_view.directory = Some(path);
+                }
+            }
+            Action::Inspect => {
+                let Some(path) = self.legacy_import_view.directory.clone() else {
+                    return;
+                };
+                self.legacy_import_view.clear_preview();
+                self.legacy_import_preview = None;
+                self.legacy_media_preview = None;
+                self.legacy_import_view.inspected = true;
+                self.media_scan_generation = self.media_scan_generation.wrapping_add(1);
+                let generation = self.media_scan_generation;
+                self.legacy_import_view.loading = true;
+                if let Some((_, _, _, cancelled, _)) = &self.media_scan {
+                    cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                let cancellation = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let worker_cancellation = std::sync::Arc::clone(&cancellation);
+                let (sender, receiver) = std::sync::mpsc::channel();
+                let scan_path = path.clone();
+                std::thread::spawn(move || {
+                    let _ = sender.send(legacy_media::inspect_cancellable(
+                        &scan_path,
+                        &worker_cancellation,
+                    ));
+                });
+                self.media_scan = Some((
+                    generation,
+                    path.clone(),
+                    self.legacy_import_view.encoding,
+                    cancellation,
+                    receiver,
+                ));
+                ctx.request_repaint();
+                let encoding = match self.legacy_import_view.encoding {
+                    Some(Encoding::Windows1251) => {
+                        stamina_data::legacy_content::Encoding::Windows1251
+                    }
+                    Some(Encoding::Utf8) => stamina_data::legacy_content::Encoding::Utf8,
+                    None => return,
+                };
+                match legacy_import::inspect(&path, encoding) {
+                    Ok(preview) => {
+                        self.legacy_import_view.files = preview
+                            .content
+                            .files
+                            .iter()
+                            .map(|file| {
+                                let (kind, count, skipped) = match &file.content {
+                                    stamina_data::legacy_content::Content::Lessons(lessons) => {
+                                        let mut count = 0;
+                                        let mut skipped = 0;
+                                        for lesson in lessons {
+                                            let has_text = lesson
+                                                .text
+                                                .as_deref()
+                                                .is_some_and(|text| !text.trim().is_empty());
+                                            if lesson.kind != ' '
+                                                && !(lesson.kind == '>' && has_text)
+                                            {
+                                                continue;
+                                            }
+                                            if lesson.name.trim().is_empty() || !has_text {
+                                                skipped += 1;
+                                            } else {
+                                                count += 1;
+                                            }
+                                        }
+                                        (
+                                            localization::tr("stamina_import.lesson_file"),
+                                            count,
+                                            skipped,
+                                        )
+                                    }
+                                    stamina_data::legacy_content::Content::Phrases(phrases) => {
+                                        let extracted = stamina_data::legacy_phrases::parse_caps(
+                                            &preview.layouts_text,
+                                            &file.extension,
+                                        )
+                                        .map(|caps| {
+                                            stamina_data::legacy_phrases::extract(
+                                                &phrases.raw,
+                                                &caps,
+                                            )
+                                        })
+                                        .unwrap_or_default();
+                                        (
+                                            localization::tr("stamina_import.phrase_file"),
+                                            extracted.phrases.len(),
+                                            extracted.skipped,
+                                        )
+                                    }
+                                };
+                                ImportItem {
+                                    label: format!(
+                                        "{} — {}",
+                                        file.path.file_name().unwrap_or_default().to_string_lossy(),
+                                        kind
+                                    ),
+                                    details: localization::format(
+                                        "stamina_import.file_details",
+                                        &FormatArgs::new()
+                                            .count(count as i64)
+                                            .insert("layouts", file.layouts.join(", ")),
+                                    ) + &if skipped > 0 {
+                                        localization::format(
+                                            "stamina_import.empty_lines",
+                                            &FormatArgs::new().count(skipped as i64),
+                                        )
+                                    } else {
+                                        String::new()
+                                    } + &if matches!(
+                                        &file.content,
+                                        stamina_data::legacy_content::Content::Lessons(_)
+                                    ) && legacy_import::lesson_name_conflict(
+                                        &self.users,
+                                        file,
+                                    ) {
+                                        localization::tr("stamina_import.name_conflict")
+                                    } else {
+                                        String::new()
+                                    },
+                                    selected: true,
+                                }
+                            })
+                            .collect();
+                        for file in &preview.content.files {
+                            if let stamina_data::legacy_content::Content::Phrases(phrases) =
+                                &file.content
+                            {
+                                if stamina_data::legacy_phrases::parse_caps(
+                                    &preview.layouts_text,
+                                    &file.extension,
+                                )
+                                .is_none()
+                                {
+                                    self.legacy_import_view.notices.push(localization::format(
+                                        "stamina_import.no_caps",
+                                        &FormatArgs::new().insert("path", file.path.display()),
+                                    ));
+                                }
+                                if phrases.raw.contains('\0') {
+                                    self.legacy_import_view.notices.push(localization::format(
+                                        "stamina_import.nul_data",
+                                        &FormatArgs::new().insert("path", file.path.display()),
+                                    ));
+                                }
+                            }
+                        }
+                        self.legacy_import_view.profiles = preview
+                            .profiles
+                            .iter()
+                            .map(|profile| {
+                                let conflict = self.users.profiles().iter().any(|existing| {
+                                    existing.name.to_lowercase()
+                                        == profile.name.trim().to_lowercase()
+                                });
+                                let count: usize =
+                                    profile.progress.iter().map(|file| file.records.len()).sum();
+                                let suffix = if conflict {
+                                    localization::tr("stamina_import.name_conflict")
+                                } else {
+                                    String::new()
+                                };
+                                ImportItem {
+                                    label: profile.name.clone(),
+                                    details: localization::format(
+                                        "stamina_import.profile_details",
+                                        &FormatArgs::new().count(count as i64),
+                                    ) + &suffix,
+                                    selected: true,
+                                }
+                            })
+                            .collect();
+                        for issue in &preview.content.issues {
+                            let reason = match &issue.kind {
+                                stamina_data::legacy_content::IssueKind::Read(_) => {
+                                    localization::tr("stamina_import.read_error")
+                                }
+                                stamina_data::legacy_content::IssueKind::InvalidEncoding => {
+                                    localization::tr("stamina_import.invalid_encoding")
+                                }
+                                stamina_data::legacy_content::IssueKind::InvalidLessons => {
+                                    localization::tr("stamina_import.invalid_lessons")
+                                }
+                            };
+                            self.legacy_import_view
+                                .notices
+                                .push(format!("{}: {reason}", issue.path.display()));
+                        }
+                        for profile in &preview.profiles {
+                            for issue in &profile.issues {
+                                use stamina_data::legacy_profiles::IssueKind;
+                                let reason = match &issue.kind {
+                                    IssueKind::Read(_) => {
+                                        localization::tr("stamina_import.read_error")
+                                    }
+                                    IssueKind::InvalidEncoding => {
+                                        localization::tr("stamina_import.invalid_encoding")
+                                    }
+                                    IssueKind::InvalidOptions => {
+                                        localization::tr("stamina_import.invalid_options")
+                                    }
+                                    IssueKind::InvalidProgressLine(line) => localization::format(
+                                        "stamina_import.invalid_progress",
+                                        &FormatArgs::new().insert("line", line),
+                                    ),
+                                    IssueKind::UnsupportedProgress => {
+                                        localization::tr("stamina_import.unsupported_progress")
+                                    }
+                                };
+                                self.legacy_import_view
+                                    .notices
+                                    .push(format!("{}: {reason}", issue.path.display()));
+                            }
+                        }
+                        self.legacy_import_view.inspected = true;
+                        self.legacy_import_preview = Some(preview);
+                    }
+                    Err(error) => self.legacy_import_view.notices.push(error),
+                }
+            }
+            Action::Import => {
+                let Some(root) = self.legacy_import_view.directory.clone() else {
+                    return;
+                };
+                let files: Vec<usize> = self
+                    .legacy_import_view
+                    .files
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, item)| item.selected.then_some(index))
+                    .collect();
+                let profiles: Vec<usize> = self
+                    .legacy_import_view
+                    .profiles
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, item)| item.selected.then_some(index))
+                    .collect();
+                let media: Vec<legacy_media::MediaItem> = self
+                    .legacy_import_view
+                    .media
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| entry.item.selected)
+                    .filter_map(|(index, _)| {
+                        self.legacy_media_preview
+                            .as_ref()?
+                            .files
+                            .get(index)
+                            .cloned()
+                    })
+                    .collect();
+                let data_selected = !files.is_empty() || !profiles.is_empty();
+                if data_selected
+                    && let Err(error) =
+                        legacy_import::check_destination(&self.users, &self.catalog, &root)
+                {
+                    self.legacy_import_view.error = error;
+                    return;
+                }
+                if !media.is_empty() {
+                    let mut destinations: Vec<PathBuf> = media
+                        .iter()
+                        .map(|file| self.legacy_media_destination(file.kind))
+                        .collect();
+                    if media
+                        .iter()
+                        .any(|file| file.kind != legacy_media::MediaKind::Background)
+                    {
+                        let audio = self.audio_resource_paths();
+                        destinations.extend([audio.music(), audio.sounds()]);
+                    }
+                    let paths: Vec<&std::path::Path> =
+                        destinations.iter().map(PathBuf::as_path).collect();
+                    if let Err(error) = legacy_media::check_destinations(&root, &paths) {
+                        let reason = if error.kind() == std::io::ErrorKind::InvalidData {
+                            localization::tr("stamina_media.destination_invalid")
+                        } else {
+                            error.to_string()
+                        };
+                        self.legacy_import_view.error =
+                            localized_error("stamina_media.preflight_error", reason);
+                        return;
+                    }
+                }
+                let mut reports = Vec::new();
+                if data_selected {
+                    if !self.save_before_switch() || !self.flush_window_placement() {
+                        self.legacy_import_view.error = self.profile_error.clone();
+                        return;
+                    }
+                    let Some(preview) = self.legacy_import_preview.as_ref() else {
+                        return;
+                    };
+                    let encoding = match self.legacy_import_view.encoding {
+                        Some(Encoding::Windows1251) => {
+                            stamina_data::legacy_content::Encoding::Windows1251
+                        }
+                        Some(Encoding::Utf8) => stamina_data::legacy_content::Encoding::Utf8,
+                        None => return,
+                    };
+                    match legacy_import::commit(
+                        &mut self.users,
+                        &mut self.catalog,
+                        preview,
+                        &root,
+                        encoding,
+                        legacy_import::Selection {
+                            files: &files,
+                            profiles: &profiles,
+                            copy_conflicts: self.legacy_import_view.conflict == Conflict::Copy,
+                        },
+                    ) {
+                        Ok(report) => reports.push(report),
+                        Err(error) => {
+                            self.legacy_import_view.error = error;
+                            return;
+                        }
+                    }
+                    self.session = None;
+                    self.last_result = None;
+                    self.result_open = false;
+                    if let Ok(Some(database)) = self.users.database()
+                        && let Ok(lessons) = database.list_lessons()
+                    {
+                        self.catalog.set_stored_lessons(lessons);
+                    }
+                }
+                if !media.is_empty() {
+                    let conflict = match self.legacy_import_view.conflict {
+                        Conflict::Skip => legacy_media::Conflict::Skip,
+                        Conflict::Copy => legacy_media::Conflict::Copy,
+                    };
+                    let work: Vec<_> = media
+                        .into_iter()
+                        .map(|file| {
+                            let destination = self.legacy_media_destination(file.kind);
+                            (file, destination)
+                        })
+                        .collect();
+                    let (sender, receiver) = std::sync::mpsc::channel();
+                    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let worker_cancelled = std::sync::Arc::clone(&cancelled);
+                    std::thread::spawn(move || {
+                        let report = legacy_media::import_batch_cancellable(
+                            &root,
+                            &work,
+                            conflict,
+                            &worker_cancelled,
+                        );
+                        let _ = sender.send(report);
+                    });
+                    self.legacy_import_view.error.clear();
+                    self.legacy_import_view.result = reports.join("\n");
+                    self.legacy_import_view.loading = true;
+                    self.legacy_import_view.committing = true;
+                    self.media_commit = Some((cancelled, receiver));
+                    ctx.request_repaint();
+                    return;
+                }
+                self.legacy_import_view.error.clear();
+                self.legacy_import_view.result = reports.join("\n");
+            }
+        }
+    }
+
     #[cfg(test)]
     fn export_profile_to(&self, path: &std::path::Path) -> Result<(), String> {
         self.export_profile_id_to(self.users.active_profile_id(), path)
@@ -2630,7 +3332,6 @@ impl StaminatorApp {
         }
         self.profile_management_target = self.users.active_profile_id().to_owned();
         self.profile_name_input.clear();
-        self.profile_filter.clear();
         Ok(())
     }
 
@@ -2688,53 +3389,47 @@ impl StaminatorApp {
                 egui::ScrollArea::vertical()
                     .id_salt("show_profiles_content")
                     .show(ui, |ui| {
-                        ui.heading(localization::tr("profiles"));
-                        ui.label(localization::tr("profile.search"));
-                        ui.text_edit_singleline(&mut self.profile_filter);
-                        let profiles =
-                            filtered_profiles(self.users.profiles(), &self.profile_filter);
-                        if profiles.is_empty() {
-                            ui.label(localization::tr("profile.no_matches"));
-                        } else {
-                            egui::ScrollArea::vertical()
-                                .max_height(280.0)
-                                .show(ui, |ui| {
-                                    for (id, name) in profiles {
-                                        let current = self.users.active_profile_id() == id;
-                                        let label = if current {
-                                            format!(
-                                                "{name}{}",
-                                                localization::tr("profile.active_marker")
-                                            )
-                                        } else {
-                                            name
-                                        };
-                                        if ui.selectable_label(current, label).clicked() && !current
+                        let profiles: Vec<_> = self
+                            .users
+                            .profiles()
+                            .iter()
+                            .map(|profile| (profile.id.clone(), profile.name.clone()))
+                            .collect();
+                        egui::ScrollArea::vertical()
+                            .max_height(280.0)
+                            .show(ui, |ui| {
+                                for (id, name) in profiles {
+                                    let current = self.users.active_profile_id() == id;
+                                    let label = if current {
+                                        format!(
+                                            "{name}{}",
+                                            localization::tr("profile.active_marker")
+                                        )
+                                    } else {
+                                        name
+                                    };
+                                    if ui.selectable_label(current, label).clicked() && !current {
+                                        if !self.save_before_switch()
+                                            || !self.flush_window_placement()
                                         {
-                                            if !self.save_before_switch()
-                                                || !self.flush_window_placement()
-                                            {
-                                                return;
+                                            return;
+                                        }
+                                        match self.users.select(&id) {
+                                            Ok(()) => {
+                                                self.session = None;
+                                                self.last_result = None;
+                                                self.result_open = false;
+                                                self.profile_error.clear();
+                                                self.sync_profile_language();
+                                                self.sync_profile_training();
+                                                self.restore_external_text();
+                                                switched = true;
                                             }
-                                            match self.users.select(&id) {
-                                                Ok(()) => {
-                                                    self.session = None;
-                                                    self.last_result = None;
-                                                    self.result_open = false;
-                                                    self.profile_error.clear();
-                                                    self.sync_profile_language();
-                                                    self.sync_profile_training();
-                                                    self.restore_external_text();
-                                                    switched = true;
-                                                }
-                                                Err(error) => {
-                                                    self.profile_error = error.to_string()
-                                                }
-                                            }
+                                            Err(error) => self.profile_error = error.to_string(),
                                         }
                                     }
-                                });
-                        }
+                                }
+                            });
                         ui.separator();
                         ui.horizontal_wrapped(|ui| {
                             if ui.button(localization::tr("profile.manage")).clicked() {
@@ -3229,6 +3924,13 @@ impl StaminatorApp {
                     self.progress_open = true;
                 }
                 ui.menu_button(localization::tr("options"), |ui| {
+                    if ui
+                        .button(localization::tr("stamina_import.title"))
+                        .clicked()
+                    {
+                        self.legacy_import_view.open = true;
+                        ui.close();
+                    }
                     if ui.button(localization::tr("audio.title")).clicked() {
                         self.audio_open = true;
                         self.refresh_audio_counts();
@@ -3653,6 +4355,11 @@ impl StaminatorApp {
             self.show_content_chooser(root.ctx());
         }
         self.show_content_editors(root.ctx());
+        self.poll_legacy_media_scan(root.ctx());
+        self.poll_legacy_media_commit(root.ctx());
+        if self.legacy_import_view.open {
+            self.show_stamina_import(root.ctx());
+        }
         if self.background_open {
             self.show_background_window(root.ctx());
         }
@@ -3734,14 +4441,34 @@ impl eframe::App for StaminatorApp {
         root.ctx()
             .request_repaint_after(std::time::Duration::from_secs(1));
         self.update_window_placement(root.ctx());
-        if root.ctx().input(|input| input.viewport().close_requested())
-            && !self.flush_window_placement()
-        {
+        if root.ctx().input(|input| input.viewport().close_requested()) && !self.goodbye_finished {
             root.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if self.goodbye_pending.is_none() && self.flush_window_placement() {
+                if !self.result_recorded {
+                    self.save_external_progress();
+                }
+                self.ensure_sound_effects();
+                if let Some(effects) = &mut self.sound_effects {
+                    self.goodbye_pending = Some(effects.play_bye());
+                } else {
+                    self.goodbye_finished = true;
+                    root.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
         }
-        if root.ctx().input(|input| input.viewport().close_requested()) && !self.result_recorded {
-            self.save_external_progress();
+        if let Some(receiver) = &self.goodbye_pending {
+            if !matches!(
+                receiver.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ) {
+                self.goodbye_pending = None;
+                self.goodbye_finished = true;
+                root.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                root.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(50));
+            }
         }
         self.draw(root);
     }
@@ -4496,6 +5223,1200 @@ mod tests {
         app.external_path = Some(PathBuf::from("example.txt"));
         app.external_text = "ab".into();
         app
+    }
+
+    #[test]
+    fn closed_import_wizard_cancels_next_files_but_polls_partial_commit_and_refreshes() {
+        let root = test_path().with_extension("closed-media-commit");
+        fs::create_dir_all(&root).unwrap();
+        let mut app = database_test_app(root.join("profile.sqlite3"));
+        let audio = app.audio_resource_paths();
+        audio.ensure_directories().unwrap();
+        fs::write(audio.music().join("copied.mp3"), b"already copied").unwrap();
+        let backgrounds = app.legacy_media_background_directory();
+        fs::create_dir_all(&backgrounds).unwrap();
+        fs::write(backgrounds.join("copied.png"), b"already copied").unwrap();
+        app.legacy_import_view.open = false;
+        app.legacy_import_view.result = "lesson/profile batch saved".into();
+        app.legacy_import_view.loading = true;
+        app.legacy_import_view.committing = true;
+
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.media_commit = Some((std::sync::Arc::clone(&cancelled), receiver));
+        sender
+            .send(legacy_media::BatchImportReport {
+                entries: vec![
+                    legacy_media::BatchImportEntry {
+                        source: PathBuf::from("Music/copied.mp3"),
+                        kind: legacy_media::MediaKind::Music,
+                        outcome: Ok(legacy_media::ImportOutcome::Imported(
+                            audio.music().join("copied.mp3"),
+                        )),
+                    },
+                    legacy_media::BatchImportEntry {
+                        source: PathBuf::from("Skins/copied.png"),
+                        kind: legacy_media::MediaKind::Background,
+                        outcome: Ok(legacy_media::ImportOutcome::Imported(
+                            backgrounds.join("copied.png"),
+                        )),
+                    },
+                ],
+                cancelled: true,
+            })
+            .unwrap();
+
+        app.poll_legacy_media_commit(&egui::Context::default());
+
+        assert!(cancelled.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(app.media_commit.is_none());
+        assert!(!app.legacy_import_view.loading);
+        assert_eq!(app.audio_counts, Some((0, 1)));
+        assert_eq!(app.background_files, vec![backgrounds.join("copied.png")]);
+        assert!(
+            app.legacy_import_view
+                .result
+                .contains("lesson/profile batch saved")
+        );
+        assert!(
+            app.legacy_import_view
+                .result
+                .contains(&localization::tr("stamina_media.cancelled_partial"))
+        );
+        drop(app);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stale_media_scan_is_cancelled_after_path_changes() {
+        let root = test_path().with_extension("stale-media-scan");
+        let mut app = database_test_app(root.clone());
+        app.legacy_import_view.open = true;
+        app.legacy_import_view.directory = Some(root.join("new-source"));
+        app.legacy_import_view.loading = true;
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        app.media_scan = Some((
+            4,
+            root.join("old-source"),
+            None,
+            std::sync::Arc::clone(&cancelled),
+            receiver,
+        ));
+
+        app.poll_legacy_media_scan(&egui::Context::default());
+
+        assert!(cancelled.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(app.media_scan.is_none());
+        assert!(!app.legacy_import_view.loading);
+        drop(app);
+        let _ = fs::remove_file(root);
+    }
+
+    #[test]
+    fn closing_preview_cancels_scan_and_disconnected_worker_clears_loading() {
+        let root = test_path().with_extension("closed-media-scan");
+        let mut app = database_test_app(root.clone());
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.legacy_import_view.loading = true;
+        app.media_scan = Some((0, root.clone(), None, Arc::clone(&cancelled), receiver));
+        app.poll_legacy_media_scan(&egui::Context::default());
+        assert!(cancelled.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(app.media_scan.is_none());
+        assert!(!app.legacy_import_view.loading);
+        drop(sender);
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.legacy_import_view.open = true;
+        app.legacy_import_view.directory = Some(root.clone());
+        app.legacy_import_view.loading = true;
+        app.media_scan = Some((
+            app.media_scan_generation,
+            root.clone(),
+            None,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            receiver,
+        ));
+        app.poll_legacy_media_scan(&egui::Context::default());
+        assert!(app.legacy_import_view.loading);
+        drop(sender);
+        app.poll_legacy_media_scan(&egui::Context::default());
+        assert!(app.media_scan.is_none());
+        assert!(!app.legacy_import_view.loading);
+        drop(app);
+        let _ = fs::remove_file(root);
+    }
+
+    #[test]
+    fn disconnected_media_commit_reports_worker_failure() {
+        let root = test_path();
+        let mut app = database_test_app(root.clone());
+        let (sender, receiver) = std::sync::mpsc::channel::<legacy_media::BatchImportReport>();
+        drop(sender);
+        app.media_commit = Some((
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            receiver,
+        ));
+        app.legacy_import_view.loading = true;
+        app.legacy_import_view.committing = true;
+
+        app.poll_legacy_media_commit(&egui::Context::default());
+
+        assert!(app.media_commit.is_none());
+        assert!(!app.legacy_import_view.loading);
+        assert!(
+            app.legacy_import_view
+                .result
+                .contains(&localization::tr("stamina_media.worker_failed"))
+        );
+        drop(app);
+        let _ = fs::remove_file(root);
+    }
+
+    #[test]
+    fn stamina_import_can_preview_media_without_encoding_and_keeps_session() {
+        let profile_path = test_path();
+        let root = test_path();
+        fs::create_dir_all(root.join("Data")).unwrap();
+        fs::write(
+            root.join("Layouts.ini"),
+            b"[LAYOUTS]\r\n00000409=en,en,English,abc\r\n",
+        )
+        .unwrap();
+        let source = b"[#] First\r\nabc\r\n";
+        fs::write(root.join("Data/lessons.en"), source).unwrap();
+        let mut app = test_app(profile_path);
+        app.show_keyboard = false;
+        app.start();
+        let before = app.session_text.clone();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let nodes = draw_accessible(&mut app, &ctx, vec![]);
+        let options = nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Опции"))
+            .unwrap()
+            .0;
+        draw_accessible(&mut app, &ctx, vec![accessible_click(options)]);
+        let nodes = draw_accessible(&mut app, &ctx, vec![]);
+        let menu_item = nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Импорт из Stamina"))
+            .unwrap()
+            .0;
+        draw_accessible(&mut app, &ctx, vec![accessible_click(menu_item)]);
+        assert!(app.legacy_import_view.open);
+        app.legacy_import_view.directory = Some(root.clone());
+        draw_accessible(&mut app, &ctx, vec![]);
+        let nodes = draw_accessible(&mut app, &ctx, vec![]);
+        let button = nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Просмотреть данные"))
+            .unwrap();
+        assert!(!button.1.is_disabled());
+        let inspect = button.0;
+        draw_accessible(&mut app, &ctx, vec![accessible_click(inspect)]);
+        assert!(app.legacy_import_view.inspected);
+        assert!(app.legacy_import_view.files.is_empty());
+        let encoding = nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("UTF-8"))
+            .unwrap()
+            .0;
+        draw_accessible(&mut app, &ctx, vec![accessible_click(encoding)]);
+        let nodes = draw_accessible(&mut app, &ctx, vec![]);
+        let button = nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Просмотреть данные"))
+            .unwrap()
+            .0;
+        draw_accessible(&mut app, &ctx, vec![accessible_click(button)]);
+        assert!(app.legacy_import_view.inspected);
+        assert_eq!(app.legacy_import_view.files.len(), 1);
+        assert!(app.legacy_import_view.files[0].selected);
+        assert_eq!(app.session_text, before);
+        assert_eq!(fs::read(root.join("Data/lessons.en")).unwrap(), source);
+        app.legacy_import_view.open = false;
+        assert!(app.session.is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stamina_import_window_saves_selected_lessons_to_database() {
+        let container = test_path();
+        let root = container.join("source");
+        fs::create_dir_all(root.join("Data")).unwrap();
+        fs::write(
+            root.join("Layouts.ini"),
+            b"[LAYOUTS]\r\n00000409=en,en,English,abc\r\n",
+        )
+        .unwrap();
+        let source = b"[#] First\r\nabc\r\n";
+        fs::write(root.join("Data/lessons.en"), source).unwrap();
+        let database_path = container.join("destination.sqlite3");
+        let users =
+            UserStore::load_database(database_path.clone(), &root.join("missing.json")).unwrap();
+        let mut app = StaminatorApp::from_parts(
+            ContentCatalog::fixture(),
+            false,
+            None,
+            users,
+            String::new(),
+            |_| {},
+        );
+        app.legacy_import_view.open = true;
+        app.legacy_import_view.directory = Some(root.clone());
+        app.legacy_import_view.encoding = Some(legacy_import_view::Encoding::Utf8);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        draw_accessible(&mut app, &ctx, vec![]);
+        let nodes = draw_accessible(&mut app, &ctx, vec![]);
+        let inspect = nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Просмотреть данные"))
+            .unwrap()
+            .0;
+        draw_accessible(&mut app, &ctx, vec![accessible_click(inspect)]);
+        let nodes = draw_accessible(&mut app, &ctx, vec![]);
+        let file = nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("lessons.en — уроки"))
+            .unwrap()
+            .0;
+        draw_accessible(&mut app, &ctx, vec![accessible_click(file)]);
+        let nodes = draw_accessible(&mut app, &ctx, vec![]);
+        assert!(
+            nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some("Импортировать выбранное"))
+                .unwrap()
+                .1
+                .is_disabled()
+        );
+        let file = nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("lessons.en — уроки"))
+            .unwrap()
+            .0;
+        draw_accessible(&mut app, &ctx, vec![accessible_click(file)]);
+        let nodes = draw_accessible(&mut app, &ctx, vec![]);
+        let import = nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Импортировать выбранное"))
+            .unwrap()
+            .0;
+        draw_accessible(&mut app, &ctx, vec![accessible_click(import)]);
+        assert!(
+            app.legacy_import_view.error.is_empty(),
+            "{}",
+            app.legacy_import_view.error
+        );
+        assert!(!app.legacy_import_view.result.is_empty());
+        let lessons = stamina_data::storage::Database::open(&database_path)
+            .unwrap()
+            .list_lessons()
+            .unwrap();
+        assert!(
+            lessons
+                .iter()
+                .any(|(lesson, builtin)| lesson.title == "First"
+                    && lesson.text == "abc"
+                    && !builtin)
+        );
+        assert_eq!(fs::read(root.join("Data/lessons.en")).unwrap(), source);
+        drop(app);
+        fs::remove_dir_all(container).unwrap();
+    }
+
+    fn import_click(app: &mut StaminatorApp, ctx: &egui::Context, label: &str) {
+        let nodes = draw_accessible(app, ctx, vec![]);
+        let id = nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label))
+            .unwrap()
+            .0;
+        draw_accessible(app, ctx, vec![accessible_click(id)]);
+        if label == localization::tr("stamina_import.inspect")
+            || label == localization::tr("stamina_import.import")
+        {
+            for _ in 0..2000 {
+                if !app.legacy_import_view.loading && app.media_commit.is_none() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                draw_accessible(app, ctx, vec![]);
+            }
+            assert!(
+                !app.legacy_import_view.loading,
+                "media operation did not finish"
+            );
+            assert!(app.media_commit.is_none(), "media commit did not finish");
+        }
+    }
+
+    fn import_test_wave() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&68u32.to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&8000u32.to_le_bytes());
+        bytes.extend_from_slice(&16000u32.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&32u32.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 32]);
+        bytes
+    }
+
+    #[test]
+    fn stamina_import_media_only_preserves_session_and_imports_each_assignment() {
+        let container = test_path();
+        let root = container.join("source");
+        for dir in ["Music", "Menu", "Sound", "Skins"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let wave = import_test_wave();
+        for file in [
+            "Music/song.wav",
+            "Menu/Menu1.wav",
+            "Sound/Ow1.wav",
+            "Sound/Start1.wav",
+            "Sound/Good1.wav",
+        ] {
+            fs::write(root.join(file), &wave).unwrap();
+        }
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 2)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        fs::write(root.join("Skins/Field.png"), png.get_ref()).unwrap();
+        let users = UserStore::load_database(
+            container.join("app.sqlite3"),
+            &container.join("absent.json"),
+        )
+        .unwrap();
+        let mut app = StaminatorApp::from_parts(
+            ContentCatalog::fixture(),
+            false,
+            None,
+            users,
+            String::new(),
+            |_| {},
+        );
+        app.selected_mode = TrainingMode::ExternalText;
+        app.external_text = "ab".into();
+        app.start();
+        app.legacy_import_view.open = true;
+        app.legacy_import_view.directory = Some(root.clone());
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        draw_accessible(&mut app, &ctx, vec![]);
+        import_click(&mut app, &ctx, "Просмотреть данные");
+        assert!(app.legacy_import_preview.is_none());
+        assert_eq!(app.legacy_import_view.media.len(), 5);
+        assert!(
+            app.legacy_import_view
+                .media
+                .iter()
+                .all(|entry| entry.item.selected)
+        );
+        import_click(&mut app, &ctx, "Снять выбор: музыка");
+        assert!(
+            app.legacy_import_view
+                .media
+                .iter()
+                .filter(|entry| entry.kind == legacy_media::MediaKind::Music)
+                .all(|entry| !entry.item.selected)
+        );
+        import_click(&mut app, &ctx, "Выбрать все: музыка");
+        assert!(
+            app.legacy_import_view
+                .media
+                .iter()
+                .all(|entry| entry.item.selected)
+        );
+        import_click(&mut app, &ctx, "Импортировать выбранное");
+        assert!(
+            app.legacy_import_view.error.is_empty(),
+            "{}",
+            app.legacy_import_view.error
+        );
+        assert_eq!(
+            app.session.as_ref().unwrap().snapshot(0).state,
+            SessionState::Ready
+        );
+        let audio = app.audio_resource_paths();
+        assert_eq!(fs::read(audio.music().join("song.wav")).unwrap(), wave);
+        assert!(
+            !audio
+                .music()
+                .with_file_name("Menu")
+                .join("Menu1.wav")
+                .exists()
+        );
+        assert!(audio.sounds().join("Ow1.wav").is_file());
+        assert!(audio.sounds().join("Start/Start1.wav").is_file());
+        assert!(audio.sounds().join("Good/Good1.wav").is_file());
+        assert!(
+            app.legacy_media_background_directory()
+                .join("Field.png")
+                .is_file()
+        );
+        assert_eq!(app.audio_counts, Some((3, 1)));
+        assert_eq!(fs::read(root.join("Music/song.wav")).unwrap(), wave);
+        import_click(&mut app, &ctx, "Импортировать выбранное");
+        assert!(app.legacy_import_view.result.contains("пропущено 5"));
+        import_click(&mut app, &ctx, "Создать копию");
+        import_click(&mut app, &ctx, "Импортировать выбранное");
+        assert!(audio.music().join("song (2).wav").is_file());
+        assert!(audio.sounds().join("Start/Start1 (2).wav").is_file());
+        assert!(
+            app.legacy_media_background_directory()
+                .join("Field (2).png")
+                .is_file()
+        );
+        assert!(app.session.is_some());
+        drop(app);
+        fs::remove_dir_all(container).unwrap();
+    }
+
+    #[test]
+    fn stamina_media_import_blocks_source_destination_before_saving_session() {
+        let container = test_path();
+        fs::create_dir_all(&container).unwrap();
+        let mut app = test_app(container.join("profile.json"));
+        let root = app.users.keyboard_directory();
+        fs::create_dir_all(root.join("Music")).unwrap();
+        fs::create_dir_all(root.join("Data")).unwrap();
+        fs::write(root.join("Music/song.wav"), import_test_wave()).unwrap();
+        fs::write(
+            root.join("Layouts.ini"),
+            b"[LAYOUTS]\r\n00000409=en,en,English,abc\r\n",
+        )
+        .unwrap();
+        fs::write(root.join("Data/lessons.en"), b"[#] Lesson\r\nabc\r\n").unwrap();
+        app.selected_mode = TrainingMode::ExternalText;
+        app.external_text = "ab".into();
+        app.start();
+        app.legacy_import_view.open = true;
+        app.legacy_import_view.directory = Some(root.clone());
+        app.legacy_import_view.encoding = Some(legacy_import_view::Encoding::Utf8);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        draw_accessible(&mut app, &ctx, vec![]);
+        import_click(&mut app, &ctx, "Просмотреть данные");
+        assert!(!app.legacy_import_view.media.is_empty());
+        assert!(!app.legacy_import_view.files.is_empty());
+        import_click(&mut app, &ctx, "Импортировать выбранное");
+        assert!(!app.legacy_import_view.error.is_empty());
+        assert_eq!(
+            app.session.as_ref().unwrap().snapshot(0).state,
+            SessionState::Ready
+        );
+        assert!(app.last_result.is_none());
+        assert_eq!(
+            fs::read(root.join("Music/song.wav")).unwrap(),
+            import_test_wave()
+        );
+        assert_eq!(fs::read_dir(root.join("Music")).unwrap().count(), 1);
+        drop(app);
+        fs::remove_dir_all(container).unwrap();
+    }
+
+    #[test]
+    fn stamina_media_remains_available_when_text_data_is_missing() {
+        let container = test_path();
+        let root = container.join("source");
+        fs::create_dir_all(root.join("Music")).unwrap();
+        fs::write(root.join("Music/song.wav"), import_test_wave()).unwrap();
+        let users = UserStore::load_database(
+            container.join("app.sqlite3"),
+            &container.join("absent.json"),
+        )
+        .unwrap();
+        let mut app = StaminatorApp::from_parts(
+            ContentCatalog::fixture(),
+            false,
+            None,
+            users,
+            String::new(),
+            |_| {},
+        );
+        app.legacy_import_view.open = true;
+        app.legacy_import_view.directory = Some(root);
+        app.legacy_import_view.encoding = Some(legacy_import_view::Encoding::Utf8);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        draw_accessible(&mut app, &ctx, vec![]);
+        import_click(&mut app, &ctx, "Просмотреть данные");
+        assert!(app.legacy_import_preview.is_none());
+        assert!(!app.legacy_import_view.notices.is_empty());
+        assert_eq!(app.legacy_import_view.media.len(), 1);
+        import_click(&mut app, &ctx, "Импортировать выбранное");
+        assert!(
+            app.legacy_import_view.error.is_empty(),
+            "{}",
+            app.legacy_import_view.error
+        );
+        assert!(
+            app.audio_resource_paths()
+                .music()
+                .join("song.wav")
+                .is_file()
+        );
+        drop(app);
+        fs::remove_dir_all(container).unwrap();
+    }
+
+    #[test]
+    fn closed_media_import_keeps_partial_report_and_refreshes_backgrounds() {
+        let container = test_path();
+        fs::create_dir_all(&container).unwrap();
+        let users = UserStore::load_database(
+            container.join("app.sqlite3"),
+            &container.join("absent.json"),
+        )
+        .unwrap();
+        let mut app = StaminatorApp::from_parts(
+            ContentCatalog::fixture(),
+            false,
+            None,
+            users,
+            String::new(),
+            |_| {},
+        );
+        let backgrounds = app.legacy_media_background_directory();
+        fs::create_dir_all(&backgrounds).unwrap();
+        let copied = backgrounds.join("selected.png");
+        fs::write(&copied, b"fixture").unwrap();
+        app.legacy_import_view.open = false;
+        app.legacy_import_view.loading = true;
+        app.legacy_import_view.committing = true;
+        app.legacy_import_view.result = "DB report".into();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        sender
+            .send(legacy_media::BatchImportReport {
+                cancelled: true,
+                entries: vec![legacy_media::BatchImportEntry {
+                    source: container.join("source/Skins/selected.png"),
+                    kind: legacy_media::MediaKind::Background,
+                    outcome: Ok(legacy_media::ImportOutcome::Imported(copied.clone())),
+                }],
+            })
+            .unwrap();
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        app.media_commit = Some((Arc::clone(&cancelled), receiver));
+        app.poll_legacy_media_scan(&egui::Context::default());
+        assert!(app.legacy_import_view.loading);
+        app.poll_legacy_media_commit(&egui::Context::default());
+        assert!(cancelled.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(app.legacy_import_view.result.contains("DB report"));
+        assert!(
+            app.legacy_import_view
+                .result
+                .contains(&localization::tr("stamina_media.cancelled_partial"))
+        );
+        assert!(app.background_files.contains(&copied));
+        assert!(!app.legacy_import_view.loading && !app.legacy_import_view.committing);
+        drop(app);
+        fs::remove_dir_all(container).unwrap();
+    }
+
+    #[test]
+    fn media_preview_displays_each_diagnostic_and_scan_failure() {
+        let container = test_path();
+        fs::create_dir_all(&container).unwrap();
+        let users = UserStore::load_database(
+            container.join("app.sqlite3"),
+            &container.join("absent.json"),
+        )
+        .unwrap();
+        let mut app = StaminatorApp::from_parts(
+            ContentCatalog::fixture(),
+            false,
+            None,
+            users,
+            String::new(),
+            |_| {},
+        );
+        app.legacy_import_view.open = true;
+        app.legacy_import_view.inspected = true;
+        app.legacy_import_view.directory = Some(container.clone());
+        let ctx = egui::Context::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reasons = [
+            legacy_media::MediaIssueReason::Read,
+            legacy_media::MediaIssueReason::Invalid,
+            legacy_media::MediaIssueReason::Unsupported,
+            legacy_media::MediaIssueReason::SymbolicLink,
+            legacy_media::MediaIssueReason::NotDirectory,
+        ];
+        tx.send(Ok(legacy_media::MediaPreview {
+            files: vec![],
+            issues: reasons
+                .iter()
+                .map(|&reason| legacy_media::MediaIssue {
+                    path: container.join("resource"),
+                    reason,
+                })
+                .collect(),
+        }))
+        .unwrap();
+        app.media_scan = Some((
+            0,
+            container.clone(),
+            None,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            rx,
+        ));
+        app.legacy_import_view.loading = true;
+        app.poll_legacy_media_scan(&ctx);
+        assert_eq!(app.legacy_import_view.notices.len(), reasons.len());
+        for key in [
+            "stamina_import.read_error",
+            "stamina_media.invalid",
+            "stamina_media.unsupported",
+            "stamina_media.symlink",
+            "stamina_media.not_directory",
+        ] {
+            assert!(
+                app.legacy_import_view
+                    .notices
+                    .iter()
+                    .any(|notice| notice.contains(&localization::tr(key))),
+                "{key}"
+            );
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid fixture",
+        )))
+        .unwrap();
+        app.media_scan = Some((
+            0,
+            container.clone(),
+            None,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            rx,
+        ));
+        app.legacy_import_view.loading = true;
+        app.poll_legacy_media_scan(&ctx);
+        assert!(!app.legacy_import_view.loading);
+        assert!(
+            app.legacy_import_view
+                .notices
+                .last()
+                .unwrap()
+                .contains(&localization::tr("stamina_media.invalid"))
+        );
+        drop(app);
+        fs::remove_dir_all(container).unwrap();
+    }
+
+    #[test]
+    fn stamina_media_reports_changed_source_and_keeps_original_session() {
+        let container = test_path();
+        let root = container.join("source");
+        fs::create_dir_all(root.join("Music")).unwrap();
+        fs::write(root.join("Music/song.wav"), import_test_wave()).unwrap();
+        let users = UserStore::load_database(
+            container.join("app.sqlite3"),
+            &container.join("absent.json"),
+        )
+        .unwrap();
+        let mut app = StaminatorApp::from_parts(
+            ContentCatalog::fixture(),
+            false,
+            None,
+            users,
+            String::new(),
+            |_| {},
+        );
+        app.selected_mode = TrainingMode::ExternalText;
+        app.external_text = "ab".into();
+        app.start();
+        app.legacy_import_view.open = true;
+        app.legacy_import_view.directory = Some(root.clone());
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        draw_accessible(&mut app, &ctx, vec![]);
+        import_click(&mut app, &ctx, "Просмотреть данные");
+        let mut changed = import_test_wave();
+        *changed.last_mut().unwrap() = 1;
+        fs::write(root.join("Music/song.wav"), &changed).unwrap();
+        import_click(&mut app, &ctx, "Импортировать выбранное");
+        assert!(
+            app.legacy_import_view.result.contains("изменился"),
+            "{}",
+            app.legacy_import_view.result
+        );
+        assert!(app.legacy_import_view.result.contains("ошибок 1"));
+        assert!(!app.audio_resource_paths().music().join("song.wav").exists());
+        assert_eq!(
+            app.session.as_ref().unwrap().snapshot(0).state,
+            SessionState::Ready
+        );
+        assert_eq!(fs::read(root.join("Music/song.wav")).unwrap(), changed);
+        drop(app);
+        fs::remove_dir_all(container).unwrap();
+    }
+
+    #[test]
+    fn stamina_import_reports_bad_files_and_clears_preview_on_encoding_change() {
+        let root = test_path();
+        fs::create_dir_all(root.join("Data")).unwrap();
+        fs::create_dir_all(root.join("Users/Alice")).unwrap();
+        fs::write(
+            root.join("Layouts.ini"),
+            b"[LAYOUTS]\r\n00000409=en,en,English,abc\r\n",
+        )
+        .unwrap();
+        fs::write(root.join("Data/lessons.en"), [0xff]).unwrap();
+        fs::write(root.join("Users/Alice/Options.ini"), b"[broken").unwrap();
+        let mut app = test_app(test_path());
+        app.legacy_import_view.open = true;
+        app.legacy_import_view.directory = Some(root.clone());
+        app.legacy_import_view.encoding = Some(legacy_import_view::Encoding::Utf8);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        draw_accessible(&mut app, &ctx, vec![]);
+        import_click(&mut app, &ctx, "Просмотреть данные");
+        assert!(app.legacy_import_view.inspected);
+        assert!(app.legacy_import_view.files.is_empty());
+        assert_eq!(app.legacy_import_view.profiles.len(), 1);
+        assert!(
+            app.legacy_import_view
+                .notices
+                .iter()
+                .any(|notice| notice.contains("неверная кодировка"))
+        );
+        assert!(
+            app.legacy_import_view
+                .notices
+                .iter()
+                .any(|notice| notice.contains("повреждён файл настроек"))
+        );
+        import_click(&mut app, &ctx, "Windows-1251");
+        assert!(!app.legacy_import_view.inspected);
+        assert!(app.legacy_import_view.profiles.is_empty());
+        assert!(app.legacy_import_view.notices.is_empty());
+        assert_eq!(fs::read(root.join("Data/lessons.en")).unwrap(), [0xff]);
+        assert_eq!(
+            fs::read(root.join("Users/Alice/Options.ini")).unwrap(),
+            b"[broken"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stamina_import_preview_counts_sentences_and_reports_missing_caps() {
+        let root = test_path();
+        fs::create_dir_all(root.join("Data")).unwrap();
+        fs::write(root.join("Layouts.ini"), b"[LAYOUTS]\r\n00000409=en,en,English,abc\r\n00000419=ru,ru,Russian,abc\r\n[en]\r\nCaps=ABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n").unwrap();
+        fs::write(
+            root.join("Data/phrases.en"),
+            b"First example sentence. Second example sentence!\r\n",
+        )
+        .unwrap();
+        fs::write(root.join("Data/phrases.ru"), "Пример предложения.\r\n").unwrap();
+        let mut app = test_app(test_path());
+        app.legacy_import_view.open = true;
+        app.legacy_import_view.directory = Some(root.clone());
+        app.legacy_import_view.encoding = Some(legacy_import_view::Encoding::Utf8);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        draw_accessible(&mut app, &ctx, vec![]);
+        import_click(&mut app, &ctx, "Просмотреть данные");
+        let english = app
+            .legacy_import_view
+            .files
+            .iter()
+            .find(|file| file.label.starts_with("phrases.en"))
+            .unwrap();
+        assert!(
+            english.details.contains("Записей: 2"),
+            "{}",
+            english.details
+        );
+        let russian = app
+            .legacy_import_view
+            .files
+            .iter()
+            .find(|file| file.label.starts_with("phrases.ru"))
+            .unwrap();
+        assert!(
+            russian.details.contains("Записей: 0"),
+            "{}",
+            russian.details
+        );
+        assert!(
+            app.legacy_import_view
+                .notices
+                .iter()
+                .any(|notice| notice.contains("phrases.ru") && notice.contains("Caps"))
+        );
+        drop(app);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stamina_import_preview_marks_existing_lesson_names() {
+        let container = test_path();
+        let root = container.join("source");
+        fs::create_dir_all(root.join("Data")).unwrap();
+        fs::write(
+            root.join("Layouts.ini"),
+            b"[LAYOUTS]\r\n00000409=en,en,English,abc\r\n",
+        )
+        .unwrap();
+        fs::write(root.join("Data/lessons.en"), b"[#] First\r\nabc\r\n").unwrap();
+        let users = UserStore::load_database(
+            container.join("app.sqlite3"),
+            &container.join("missing.json"),
+        )
+        .unwrap();
+        let mut db = users.database().unwrap().unwrap();
+        db.create_user_lesson(&stamina_data::JsonLesson {
+            version: 1,
+            id: "existing".into(),
+            title: "first".into(),
+            language: "en".into(),
+            description: None,
+            text: "other".into(),
+        })
+        .unwrap();
+        drop(db);
+        let mut app = StaminatorApp::from_parts(
+            ContentCatalog::fixture(),
+            false,
+            None,
+            users,
+            String::new(),
+            |_| {},
+        );
+        app.legacy_import_view.open = true;
+        app.legacy_import_view.directory = Some(root.clone());
+        app.legacy_import_view.encoding = Some(legacy_import_view::Encoding::Utf8);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        draw_accessible(&mut app, &ctx, vec![]);
+        import_click(&mut app, &ctx, "Просмотреть данные");
+        let item = app
+            .legacy_import_view
+            .files
+            .iter()
+            .find(|item| item.label.starts_with("lessons.en"))
+            .unwrap();
+        assert!(
+            item.details.contains("имя уже существует"),
+            "{}",
+            item.details
+        );
+        drop(app);
+        fs::remove_dir_all(container).unwrap();
+    }
+
+    #[test]
+    fn stamina_import_preview_reports_legacy_file_problems_and_group_lessons() {
+        let root = test_path();
+        fs::create_dir_all(root.join("Data")).unwrap();
+        fs::create_dir_all(root.join("Users/Alice")).unwrap();
+        fs::create_dir_all(root.join("Users/Bob")).unwrap();
+        fs::write(root.join("Layouts.ini"), b"[LAYOUTS]\r\n00000409=en,en,English,abc\r\n00000419=ru,ru,Russian,abc\r\n[en]\r\nCaps=ABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n").unwrap();
+        fs::write(root.join("Data/lessons.en"), b"invalid lesson file").unwrap();
+        fs::write(
+            root.join("Data/lessons.ru"),
+            b"[#]>Group\r\nA group exercise\r\n[#] Valid\r\nabc\r\n[#] \r\nabc\r\n[#] Empty\r\n[#]>Menu\r\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Data/phrases.en"),
+            b"Short. A valid sentence.\0Trailing text.",
+        )
+        .unwrap();
+        fs::write(root.join("Users/Alice/progress.en"), b"bad row\r\n").unwrap();
+        fs::write(root.join("Users/Alice/progress.zz"), b"unused").unwrap();
+        fs::write(root.join("Users/Bob/progress.en"), [0x98]).unwrap();
+        let mut app = test_app(test_path());
+        app.legacy_import_view.open = true;
+        app.legacy_import_view.directory = Some(root.clone());
+        app.legacy_import_view.encoding = Some(legacy_import_view::Encoding::Windows1251);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        draw_accessible(&mut app, &ctx, vec![]);
+        import_click(&mut app, &ctx, "Просмотреть данные");
+        let notices = app.legacy_import_view.notices.join("\n");
+        for expected in [
+            "уроки не распознаны",
+            "неверная строка истории",
+            "неизвестная раскладка истории",
+            "неверная кодировка",
+            "NUL",
+        ] {
+            assert!(notices.contains(expected), "{expected}: {notices}");
+        }
+        let group = app
+            .legacy_import_view
+            .files
+            .iter()
+            .find(|file| file.label.starts_with("lessons.ru"))
+            .unwrap();
+        assert!(group.details.contains("Записей: 2"), "{}", group.details);
+        assert!(
+            group.details.contains("отклонено кандидатов: 2"),
+            "{}",
+            group.details
+        );
+        let phrases = app
+            .legacy_import_view
+            .files
+            .iter()
+            .find(|file| file.label.starts_with("phrases.en"))
+            .unwrap();
+        assert!(
+            phrases.details.contains("отклонено кандидатов"),
+            "{}",
+            phrases.details
+        );
+        drop(app);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stamina_import_checks_destination_before_stopping_session() {
+        let root = test_path();
+        fs::create_dir_all(root.join("Data")).unwrap();
+        fs::write(
+            root.join("Layouts.ini"),
+            b"[LAYOUTS]\r\n00000409=en,en,English,abc\r\n",
+        )
+        .unwrap();
+        fs::write(root.join("Data/lessons.en"), b"[#] First\r\nabc\r\n").unwrap();
+        let database = root.join("destination.sqlite3");
+        let users = UserStore::load_database(database, &root.join("missing.json")).unwrap();
+        let mut app = StaminatorApp::from_parts(
+            ContentCatalog::fixture(),
+            false,
+            None,
+            users,
+            String::new(),
+            |_| {},
+        );
+        app.selected_mode = TrainingMode::ExternalText;
+        app.external_text = "ab".into();
+        app.start();
+        assert_eq!(
+            app.session.as_ref().unwrap().snapshot(0).state,
+            SessionState::Ready
+        );
+        app.legacy_import_view.open = true;
+        app.legacy_import_view.directory = Some(root.clone());
+        app.legacy_import_view.encoding = Some(legacy_import_view::Encoding::Utf8);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        draw_accessible(&mut app, &ctx, vec![]);
+        import_click(&mut app, &ctx, "Просмотреть данные");
+        import_click(&mut app, &ctx, "Импортировать выбранное");
+        assert!(!app.legacy_import_view.error.is_empty());
+        assert_eq!(
+            app.session.as_ref().unwrap().snapshot(0).state,
+            SessionState::Ready
+        );
+        assert!(app.last_result.is_none());
+        drop(app);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stamina_import_shows_preview_and_changed_source_errors() {
+        let container = test_path();
+        let root = container.join("source");
+        fs::create_dir_all(root.join("Data")).unwrap();
+        let users = UserStore::load_database(
+            container.join("app.sqlite3"),
+            &container.join("missing.json"),
+        )
+        .unwrap();
+        let mut app = StaminatorApp::from_parts(
+            ContentCatalog::fixture(),
+            false,
+            None,
+            users,
+            String::new(),
+            |_| {},
+        );
+        app.legacy_import_view.open = true;
+        app.legacy_import_view.directory = Some(root.clone());
+        app.legacy_import_view.encoding = Some(legacy_import_view::Encoding::Utf8);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        draw_accessible(&mut app, &ctx, vec![]);
+        import_click(&mut app, &ctx, "Просмотреть данные");
+        assert!(!app.legacy_import_view.notices.is_empty());
+        assert!(app.legacy_import_view.inspected);
+        assert!(app.legacy_import_preview.is_none());
+        fs::write(
+            root.join("Layouts.ini"),
+            b"[LAYOUTS]\r\n00000409=en,en,English,abc\r\n",
+        )
+        .unwrap();
+        fs::write(root.join("Data/lessons.en"), b"[#] First\r\nabc\r\n").unwrap();
+        import_click(&mut app, &ctx, "Просмотреть данные");
+        assert!(app.legacy_import_view.error.is_empty());
+        assert!(app.legacy_import_view.inspected);
+        fs::write(root.join("Data/lessons.en"), b"[#] Changed\r\nxyz\r\n").unwrap();
+        import_click(&mut app, &ctx, "Импортировать выбранное");
+        assert!(
+            app.legacy_import_view.error.contains("изменились"),
+            "{}",
+            app.legacy_import_view.error
+        );
+        assert!(
+            app.users
+                .database()
+                .unwrap()
+                .unwrap()
+                .list_lessons()
+                .unwrap()
+                .is_empty()
+        );
+        drop(app);
+        fs::remove_dir_all(container).unwrap();
+    }
+
+    #[test]
+    fn stamina_import_preserves_current_result_when_save_conflicts() {
+        let container = test_path();
+        let root = container.join("source");
+        fs::create_dir_all(root.join("Data")).unwrap();
+        fs::write(
+            root.join("Layouts.ini"),
+            b"[LAYOUTS]\r\n00000409=en,en,English,abc\r\n",
+        )
+        .unwrap();
+        fs::write(root.join("Data/lessons.en"), b"[#] First\r\nabc\r\n").unwrap();
+        let database_path = container.join("app.sqlite3");
+        let users =
+            UserStore::load_database(database_path.clone(), &container.join("missing.json"))
+                .unwrap();
+        let mut app = StaminatorApp::from_parts(
+            ContentCatalog::fixture(),
+            false,
+            None,
+            users,
+            String::new(),
+            |_| {},
+        );
+        app.selected_mode = TrainingMode::ExternalText;
+        app.external_text = "ab".into();
+        app.start();
+        app.type_input_char('a', 1);
+        app.legacy_import_view.open = true;
+        app.legacy_import_view.directory = Some(root.clone());
+        app.legacy_import_view.encoding = Some(legacy_import_view::Encoding::Utf8);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        draw_accessible(&mut app, &ctx, vec![]);
+        import_click(&mut app, &ctx, "Просмотреть данные");
+        let mut other = stamina_data::storage::Database::open(&database_path).unwrap();
+        let snapshot = other.load_snapshot().unwrap();
+        other.save_snapshot(&snapshot).unwrap();
+        drop(other);
+        import_click(&mut app, &ctx, "Импортировать выбранное");
+        assert!(!app.legacy_import_view.error.is_empty());
+        assert!(app.result_open);
+        assert!(!app.result_recorded);
+        assert_eq!(app.session.as_ref().unwrap().stats().correct, 1);
+        assert!(
+            app.users
+                .database()
+                .unwrap()
+                .unwrap()
+                .list_lessons()
+                .unwrap()
+                .is_empty()
+        );
+        drop(app);
+        fs::remove_dir_all(container).unwrap();
+    }
+
+    #[test]
+    fn stamina_import_profile_conflicts_allow_skip_then_copy() {
+        let container = test_path();
+        let root = container.join("source");
+        fs::create_dir_all(root.join("Data")).unwrap();
+        fs::create_dir_all(root.join("Users/Alice")).unwrap();
+        fs::write(
+            root.join("Layouts.ini"),
+            b"[LAYOUTS]\r\n00000409=en,en,English,abc\r\n",
+        )
+        .unwrap();
+        fs::write(root.join("Users/Alice/Options.ini"), b"[COMMON]\r\n").unwrap();
+        fs::write(
+            root.join("Users/Alice/progress.en"),
+            b"01.02.2024\t123\t1.00\t1:02\r\n",
+        )
+        .unwrap();
+        let path = container.join("store.sqlite3");
+        let mut users = UserStore::load_database(path.clone(), &root.join("absent.json")).unwrap();
+        users.create("Alice").unwrap();
+        let original_count = users.profiles().len();
+        let mut app = StaminatorApp::from_parts(
+            ContentCatalog::fixture(),
+            false,
+            None,
+            users,
+            String::new(),
+            |_| {},
+        );
+        app.legacy_import_view.open = true;
+        app.legacy_import_view.directory = Some(root.clone());
+        app.legacy_import_view.encoding = Some(legacy_import_view::Encoding::Utf8);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        draw_accessible(&mut app, &ctx, vec![]);
+        import_click(&mut app, &ctx, "Просмотреть данные");
+        assert!(
+            app.legacy_import_view.profiles[0]
+                .details
+                .contains("имя уже существует")
+        );
+        import_click(&mut app, &ctx, "Импортировать выбранное");
+        assert!(
+            app.legacy_import_view.error.is_empty(),
+            "{}",
+            app.legacy_import_view.error
+        );
+        assert_eq!(app.users.profiles().len(), original_count);
+        import_click(&mut app, &ctx, "Создать копию");
+        import_click(&mut app, &ctx, "Импортировать выбранное");
+        assert!(
+            app.legacy_import_view.error.is_empty(),
+            "{}",
+            app.legacy_import_view.error
+        );
+        let copy = app
+            .users
+            .profiles()
+            .iter()
+            .find(|profile| profile.name == "Alice (2)")
+            .unwrap();
+        assert_eq!(copy.results.len(), 1);
+        drop(app);
+        let reopened = UserStore::load_database(path, &root.join("absent.json")).unwrap();
+        assert!(
+            reopened
+                .profiles()
+                .iter()
+                .any(|profile| profile.name == "Alice (2)" && profile.results.len() == 1)
+        );
+        fs::remove_dir_all(container).unwrap();
     }
 
     #[test]
@@ -8075,18 +9996,6 @@ mod tests {
             0
         );
         let _ = fs::remove_file(path);
-    }
-
-    #[test]
-    fn profile_search_matches_case_insensitively_and_reports_no_match() {
-        let path = test_path();
-        let mut users = UserStore::load_from(&path).unwrap();
-        users.create("Alice Example").unwrap();
-        let found = filtered_profiles(users.profiles(), " ALICE ");
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].1, "Alice Example");
-        assert!(filtered_profiles(users.profiles(), "no match").is_empty());
-        fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -594,6 +594,65 @@ impl UserStore {
         }
     }
 
+    pub(crate) fn storage_path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Apply an import without letting a later snapshot save remove imported profiles.
+    pub fn import_stamina_batch(
+        &mut self,
+        identity: &str,
+        profiles: &[stamina_data::storage::Profile],
+        lessons: &[stamina_data::storage::LessonDocument],
+        settings: &[(String, String, String)],
+    ) -> io::Result<bool> {
+        let mut db = self.database()?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                localization::tr("profile.database_unavailable"),
+            )
+        })?;
+        if db.has_stamina_import(identity).map_err(storage_io_error)? {
+            return Ok(false);
+        }
+        let mut converted = Vec::with_capacity(profiles.len());
+        for profile in profiles {
+            let mut parsed: Profile =
+                serde_json::from_value(serde_json::to_value(profile).map_err(invalid_data)?)
+                    .map_err(invalid_data)?;
+            valid_name(&parsed.name)?;
+            ensure_unique(&self.profiles, &parsed.name, None)?;
+            ensure_unique(&converted, &parsed.name, None)?;
+            if let Some((_, _, value)) = settings
+                .iter()
+                .find(|(id, key, _)| id == &parsed.id && key == "audio_settings")
+            {
+                parsed.audio_settings = serde_json::from_str(value).map_err(invalid_data)?;
+            }
+            converted.push(parsed);
+        }
+        self.profiles
+            .try_reserve(converted.len())
+            .map_err(io::Error::other)?;
+        match db
+            .import_stamina_batch_with_settings(
+                identity,
+                self.revision.get(),
+                profiles,
+                lessons,
+                settings,
+            )
+            .map_err(storage_io_error)?
+        {
+            Some(revision) => {
+                self.profiles.extend(converted);
+                self.revision.set(revision);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     /// Restore a checked backup and retain a copy of the previous database.
     pub fn restore_backup(&mut self, source: &Path) -> io::Result<PathBuf> {
         let mut database = self.database()?.ok_or_else(|| {

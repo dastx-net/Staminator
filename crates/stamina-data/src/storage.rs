@@ -487,6 +487,87 @@ impl Database {
     pub fn load_snapshot(&self) -> Result<Snapshot, StorageError> {
         load_snapshot_conn(&self.connection)
     }
+    pub fn has_stamina_import(&self, identity: &str) -> Result<bool, StorageError> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM metadata WHERE key=?1)",
+            [format!("stamina_import:{identity}")],
+            |row| row.get(0),
+        )?)
+    }
+    /// Atomically add a Stamina import batch. The caller supplies an identity
+    /// covering both source and content; an already committed identity is skipped.
+    /// Existing profile or lesson IDs are never overwritten.
+    pub fn import_stamina_batch(
+        &mut self,
+        identity: &str,
+        expected_revision: u64,
+        profiles: &[Profile],
+        lessons: &[LessonDocument],
+    ) -> Result<Option<u64>, StorageError> {
+        self.import_stamina_batch_with_settings(identity, expected_revision, profiles, lessons, &[])
+    }
+    /// Import profile settings in the same transaction as their profiles.
+    pub fn import_stamina_batch_with_settings(
+        &mut self,
+        identity: &str,
+        expected_revision: u64,
+        profiles: &[Profile],
+        lessons: &[LessonDocument],
+        settings: &[(String, String, String)],
+    ) -> Result<Option<u64>, StorageError> {
+        let tx = self.connection.transaction()?;
+        let marker = format!("stamina_import:{identity}");
+        let done: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM metadata WHERE key=?1)",
+            [&marker],
+            |r| r.get(0),
+        )?;
+        if done {
+            return Ok(None);
+        }
+        let actual = snapshot_revision(&tx)?;
+        if actual != expected_revision {
+            return Err(StorageError::RevisionConflict {
+                expected: expected_revision,
+                actual,
+            });
+        }
+        for p in profiles {
+            let ext = p
+                .external_text
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+            let background = serde_json::to_string(&p.background)?;
+            tx.execute(
+                "INSERT INTO profiles(id,name,content_language,external_text,interface_language,background) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![p.id, p.name, p.content_language, ext, p.interface_language, background],
+            )?;
+            for result in &p.results {
+                insert_result(&tx, &p.id, result)?;
+            }
+        }
+        for lesson in lessons {
+            tx.execute(
+                "INSERT INTO lessons(id,document,built_in) VALUES(?1,?2,0)",
+                params![lesson.id, serde_json::to_string(lesson)?],
+            )?;
+        }
+        for (profile, key, value) in settings {
+            if !profiles.iter().any(|p| p.id == *profile) {
+                return Err(StorageError::Sql(rusqlite::Error::InvalidQuery));
+            }
+            tx.execute(
+                "INSERT INTO settings(profile_id,key,value) VALUES(?1,?2,?3)",
+                params![profile, key, value],
+            )?;
+        }
+        tx.execute("INSERT INTO metadata(key,value) VALUES(?1,'1')", [&marker])?;
+        let next = actual.checked_add(1).ok_or(rusqlite::Error::InvalidQuery)?;
+        set_snapshot_revision(&tx, next)?;
+        tx.commit()?;
+        Ok(Some(next))
+    }
     pub fn import_profiles_json(&mut self, path: impl AsRef<Path>) -> Result<bool, StorageError> {
         let tx = self.connection.transaction()?;
         let done: bool = tx.query_row(
@@ -886,6 +967,180 @@ fn insert_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stamina_settings_are_atomic_with_new_profiles() {
+        let mut db = Database::open(":memory:").unwrap();
+        let profile = Profile {
+            id: "new".into(),
+            name: "New".into(),
+            results: vec![],
+            external_text: None,
+            content_language: "RU".into(),
+            interface_language: "RU".into(),
+            background: BackgroundImageSettings::default(),
+        };
+        let invalid = vec![(
+            "other".to_owned(),
+            "audio_settings".to_owned(),
+            "{}".to_owned(),
+        )];
+        assert!(db
+            .import_stamina_batch_with_settings(
+                "id",
+                0,
+                std::slice::from_ref(&profile),
+                &[],
+                &invalid
+            )
+            .is_err());
+        assert!(db.load_snapshot().unwrap().profiles.is_empty());
+        assert!(!db.has_stamina_import("id").unwrap());
+        let settings = vec![(
+            "new".to_owned(),
+            "audio_settings".to_owned(),
+            "{\"music_enabled\":false}".to_owned(),
+        )];
+        assert_eq!(
+            db.import_stamina_batch_with_settings("id", 0, &[profile], &[], &settings)
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            db.get_setting("new", "audio_settings").unwrap().as_deref(),
+            Some("{\"music_enabled\":false}")
+        );
+    }
+
+    #[test]
+    fn stamina_batch_is_atomic_idempotent_and_revision_checked() {
+        let mut database = Database::open(":memory:").unwrap();
+        let profile = Profile {
+            id: "imported".into(),
+            name: "Alice".into(),
+            results: vec![ResultRecord {
+                timestamp: 1_700_000_000,
+                mode: "legacy".into(),
+                layout: "ru".into(),
+                exercise: "unknown".into(),
+                correct: 0,
+                errors: 0,
+                elapsed_ms: 120_000,
+                cpm: 175.0,
+                error_percent: 2.5,
+                stop_reason: "unknown".into(),
+            }],
+            external_text: None,
+            content_language: "RU".into(),
+            interface_language: "RU".into(),
+            background: BackgroundImageSettings::default(),
+        };
+        let lesson = LessonDocument {
+            version: 1,
+            id: "lesson".into(),
+            title: "Lesson".into(),
+            language: "ru".into(),
+            description: None,
+            text: "text".into(),
+        };
+        assert_eq!(
+            database
+                .import_stamina_batch(
+                    "source/hash",
+                    0,
+                    std::slice::from_ref(&profile),
+                    std::slice::from_ref(&lesson)
+                )
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            database.load_snapshot().unwrap().profiles,
+            vec![profile.clone()]
+        );
+        assert_eq!(
+            database.lesson("lesson").unwrap(),
+            Some((lesson.clone(), false))
+        );
+        assert_eq!(
+            database
+                .import_stamina_batch(
+                    "source/hash",
+                    0,
+                    std::slice::from_ref(&profile),
+                    std::slice::from_ref(&lesson)
+                )
+                .unwrap(),
+            None
+        );
+        assert!(matches!(
+            database.import_stamina_batch("other", 0, &[], &[]),
+            Err(StorageError::RevisionConflict { .. })
+        ));
+        let new_profile = Profile {
+            id: "new".into(),
+            ..profile
+        };
+        assert!(database
+            .import_stamina_batch("other", 1, std::slice::from_ref(&new_profile), &[lesson])
+            .is_err());
+        assert_eq!(database.load_snapshot().unwrap().profiles.len(), 1);
+        assert_eq!(database.load_snapshot_with_revision().unwrap().revision, 1);
+        assert_eq!(
+            database
+                .import_stamina_batch("other", 1, &[new_profile], &[])
+                .unwrap(),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn stamina_batch_profile_conflict_rolls_back_batch_and_marker() {
+        let mut database = Database::open(":memory:").unwrap();
+        let existing = Profile {
+            id: "existing".into(),
+            name: "Existing".into(),
+            results: vec![],
+            external_text: None,
+            content_language: "RU".into(),
+            interface_language: "RU".into(),
+            background: BackgroundImageSettings::default(),
+        };
+        database
+            .import_stamina_batch("first", 0, std::slice::from_ref(&existing), &[])
+            .unwrap();
+        let new_profile = Profile {
+            id: "new".into(),
+            name: "New".into(),
+            ..existing.clone()
+        };
+        let lesson = LessonDocument {
+            version: 1,
+            id: "new-lesson".into(),
+            title: "Lesson".into(),
+            language: "ru".into(),
+            description: None,
+            text: "text".into(),
+        };
+        assert!(database
+            .import_stamina_batch(
+                "second",
+                1,
+                &[new_profile.clone(), existing.clone()],
+                std::slice::from_ref(&lesson)
+            )
+            .is_err());
+        let snapshot = database.load_snapshot_with_revision().unwrap();
+        assert_eq!(snapshot.revision, 1);
+        assert_eq!(snapshot.snapshot.profiles, vec![existing]);
+        assert!(database.lesson("new-lesson").unwrap().is_none());
+        assert_eq!(
+            database
+                .import_stamina_batch("second", 1, &[new_profile], &[lesson])
+                .unwrap(),
+            Some(2)
+        );
+    }
 
     #[test]
     fn backup_failure_preserves_the_original_database() {
