@@ -9,7 +9,7 @@ workspace = true
 [dependencies]
 eframe = "0.37.0"
 egui = "0.37.0"
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp"] }
 rfd = "0.17.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -19,7 +19,7 @@ staminator-core = { path = "../../crates/core" }
 stamina-data = { path = "../../crates/stamina-data" }
 arabic_reshaper = "0.4.2"
 unicode-bidi = "0.3"
-rodio = { version = "0.21", default-features = false, features = ["playback", "mp3", "wav"] }
+rodio = { version = "0.21", default-features = false, features = ["playback", "mp3", "wav", "symphonia-adpcm"] }
 
 [dev-dependencies]
 accesskit = "0.25.2"

@@ -56,7 +56,7 @@ fn show_recent_history(ui: &mut egui::Ui, chronological: &[&crate::user_store::R
         for record in chronological.iter().rev() {
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new(format_timestamp(record.timestamp)).strong());
+                ui.label(RichText::new(format_record_date(record)).strong());
                 ui.horizontal_wrapped(|ui| {
                     ui.label(format!(
                         "{}: {}",
@@ -84,10 +84,9 @@ fn show_recent_history(ui: &mut egui::Ui, chronological: &[&crate::user_store::R
                         )
                     ));
                     ui.label(format!(
-                        "{}: {} ({:.1}%)",
+                        "{}: {}",
                         tr("progress.column.errors"),
-                        record.errors,
-                        record.error_percent
+                        format_record_errors(record)
                     ));
                 });
             });
@@ -111,7 +110,7 @@ fn show_recent_history(ui: &mut egui::Ui, chronological: &[&crate::user_store::R
                 }
                 ui.end_row();
                 for record in chronological.iter().rev() {
-                    let date = format_timestamp(record.timestamp);
+                    let date = format_record_date(record);
                     ui.label(date);
                     ui.label(display_mode(&record.mode));
                     ui.label(display_layout(&record.layout));
@@ -120,7 +119,7 @@ fn show_recent_history(ui: &mut egui::Ui, chronological: &[&crate::user_store::R
                         "unit.characters_per_minute",
                         &staminator_core::FormatArgs::new().insert("value", record.cpm),
                     ));
-                    ui.label(format!("{} ({:.1}%)", record.errors, record.error_percent));
+                    ui.label(format_record_errors(record));
                     ui.end_row();
                 }
             });
@@ -128,6 +127,9 @@ fn show_recent_history(ui: &mut egui::Ui, chronological: &[&crate::user_store::R
 }
 
 fn display_mode(value: &str) -> String {
+    if value == "legacy.stamina" {
+        return "—".into();
+    }
     let key = match value {
         "Уроки" | "mode.lessons" => "mode.lessons",
         "Фразы" | "mode.phrases" => "mode.phrases",
@@ -137,6 +139,25 @@ fn display_mode(value: &str) -> String {
         _ => return value.to_owned(),
     };
     tr(key)
+}
+
+fn format_record_date(record: &crate::user_store::ResultRecord) -> String {
+    if record.mode != "legacy.stamina" {
+        return format_timestamp(record.timestamp);
+    }
+    i64::try_from(record.timestamp)
+        .ok()
+        .and_then(|timestamp| chrono::Utc.timestamp_opt(timestamp, 0).single())
+        .map(|date| date.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| "—".into())
+}
+
+fn format_record_errors(record: &crate::user_store::ResultRecord) -> String {
+    if record.mode == "legacy.stamina" {
+        format!("— ({:.1}%)", record.error_percent)
+    } else {
+        format!("{} ({:.1}%)", record.errors, record.error_percent)
+    }
 }
 
 fn display_layout(value: &str) -> String {
@@ -501,5 +522,28 @@ mod tests {
         assert!(shapes.lines().any(|line| line == "Раскладка"));
         assert!(shapes.contains("Упражнение 7"));
         assert!(shapes.contains("Обычный"));
+    }
+
+    #[test]
+    fn imported_history_shows_date_only_and_unknown_fields_in_both_layouts() {
+        crate::localization::set_language("RU");
+        let mut legacy = record(7);
+        legacy.mode = "legacy.stamina".into();
+        // 2024-01-01 12:00 UTC; rendering must not depend on the local zone.
+        legacy.timestamp = 1_704_110_400;
+        legacy.errors = 42;
+        legacy.error_percent = 1.5;
+        assert_eq!(format_record_date(&legacy), "2024-01-01");
+        assert_eq!(format_record_errors(&legacy), "— (1.5%)");
+        assert_eq!(display_mode(&legacy.mode), "—");
+        for width in [680.0, 1400.0] {
+            let shapes = render_recent_history_at_width(&[legacy.clone()], width);
+            assert!(shapes.contains("2024-01-01"), "{shapes}");
+            assert!(shapes.contains("— (1.5%)"), "{shapes}");
+            assert!(!shapes.contains("42 (1.5%)"), "{shapes}");
+            assert!(!shapes.contains("legacy.stamina"), "{shapes}");
+        }
+        legacy.timestamp = u64::MAX;
+        assert_eq!(format_record_date(&legacy), "—");
     }
 }

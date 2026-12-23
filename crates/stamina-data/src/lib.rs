@@ -2,6 +2,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod legacy_content;
+pub mod legacy_lessons;
+pub mod legacy_phrases;
+pub mod legacy_profiles;
+pub mod progress;
 pub mod storage;
 
 use encoding_rs::WINDOWS_1251;

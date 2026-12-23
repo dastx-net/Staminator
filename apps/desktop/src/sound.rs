@@ -29,6 +29,15 @@ enum Command {
         snapshot: SoundSnapshot,
         system_player: fn(SoundEvent),
     },
+    PlayEvent {
+        directory: PathBuf,
+        event: SoundEvent,
+        system_player: fn(SoundEvent),
+    },
+    PlayBye {
+        directory: PathBuf,
+        finished: Sender<()>,
+    },
     SystemTone(SoundEvent, fn(SoundEvent)),
     Stop,
     ResetOutput,
@@ -82,6 +91,21 @@ impl SoundService {
             .map_err(|_| "audio worker has stopped".to_owned())
     }
 
+    fn play_event(
+        &self,
+        directory: PathBuf,
+        event: SoundEvent,
+        system_player: fn(SoundEvent),
+    ) -> Result<(), String> {
+        self.commands
+            .send(Command::PlayEvent {
+                directory,
+                event,
+                system_player,
+            })
+            .map_err(|_| "audio worker has stopped".to_owned())
+    }
+
     /// Stop the current user-file playback.
     pub fn stop(&self) -> Result<(), String> {
         self.commands
@@ -111,15 +135,21 @@ impl Default for SoundService {
 fn audio_worker(commands: Receiver<Command>, errors: Sender<String>) {
     let mut stream = None;
     let mut sink: Option<rodio::Sink> = None;
+    let mut start_sink: Option<rodio::Sink> = None;
     let mut volume = 1.0_f32;
     let mut cached_directory: Option<PathBuf> = None;
     let mut cached_files: Result<Vec<PathBuf>, String> = Ok(Vec::new());
     let mut fallback_allowed = false;
     let mut next_file = 0;
+    let mut event_files: std::collections::HashMap<PathBuf, (Vec<PathBuf>, usize)> =
+        std::collections::HashMap::new();
     while let Ok(command) = commands.recv() {
         match command {
             Command::Stop => {
                 if let Some(current) = sink.take() {
+                    current.stop();
+                }
+                if let Some(current) = start_sink.take() {
                     current.stop();
                 }
             }
@@ -128,14 +158,85 @@ fn audio_worker(commands: Receiver<Command>, errors: Sender<String>) {
                 if let Some(current) = sink.as_ref() {
                     current.set_volume(volume);
                 }
+                if let Some(current) = start_sink.as_ref() {
+                    current.set_volume(volume);
+                }
             }
             Command::ResetOutput => {
                 if let Some(current) = sink.take() {
                     current.stop();
                 }
+                if let Some(current) = start_sink.take() {
+                    current.stop();
+                }
                 stream = None;
             }
             Command::SystemTone(event, system_player) => system_player(event),
+            Command::PlayBye {
+                directory,
+                finished,
+            } => {
+                if let Some(current) = start_sink.take() {
+                    current.stop();
+                }
+                match crate::audio_resources::AudioResources::files(&directory) {
+                    Ok(files) => {
+                        if let Some(path) = files.first() {
+                            play_file_on_output(
+                                path.clone(),
+                                &mut stream,
+                                &mut start_sink,
+                                volume,
+                                &errors,
+                            );
+                            if let Some(current) = start_sink.take() {
+                                current.sleep_until_end();
+                            }
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        let _ = errors.send(format!(
+                            "cannot read sound directory {}: {error}",
+                            directory.display()
+                        ));
+                    }
+                }
+                let _ = finished.send(());
+            }
+            Command::PlayEvent {
+                directory,
+                event,
+                system_player,
+            } => match crate::audio_resources::AudioResources::files(&directory) {
+                Ok(files) => {
+                    let (cached_files, next_file) = event_files.entry(directory).or_default();
+                    if *cached_files != files {
+                        *cached_files = files;
+                        *next_file = 0;
+                    }
+                    if cached_files.is_empty() {
+                        if event == SoundEvent::Start {
+                            system_player(event);
+                        }
+                    } else {
+                        let path = cached_files[*next_file % cached_files.len()].clone();
+                        *next_file = (*next_file + 1) % cached_files.len();
+                        play_file_on_output(path, &mut stream, &mut start_sink, volume, &errors);
+                    }
+                }
+                Err(error) => {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        let _ = errors.send(format!(
+                            "cannot read sound directory {}: {error}",
+                            directory.display()
+                        ));
+                    }
+                    if event == SoundEvent::Start {
+                        system_player(event);
+                    }
+                }
+            },
             Command::PlayError {
                 directory,
                 snapshot,
@@ -170,6 +271,7 @@ fn audio_worker(commands: Receiver<Command>, errors: Sender<String>) {
         }
     }
     drop(sink);
+    drop(start_sink);
     drop(stream);
 }
 
@@ -228,6 +330,8 @@ mod tests {
     static SYSTEM_TONES: AtomicUsize = AtomicUsize::new(0);
     static LATE_SYSTEM_TONES: AtomicUsize = AtomicUsize::new(0);
     static CHANGING_SYSTEM_TONES: AtomicUsize = AtomicUsize::new(0);
+    static START_SYSTEM_TONES: AtomicUsize = AtomicUsize::new(0);
+    static EVENT_SYSTEM_TONES: AtomicUsize = AtomicUsize::new(0);
     static CALLBACK_THREAD: std::sync::OnceLock<Mutex<Option<thread::ThreadId>>> =
         std::sync::OnceLock::new();
 
@@ -241,6 +345,147 @@ mod tests {
 
     fn fake_changing_system_tone(_: SoundEvent) {
         CHANGING_SYSTEM_TONES.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn fake_start_tone(event: SoundEvent) {
+        if event == SoundEvent::Start {
+            START_SYSTEM_TONES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn count_event_tone(_: SoundEvent) {
+        EVENT_SYSTEM_TONES.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn farewell_signals_completion_when_disabled_missing_or_invalid() {
+        let directory = temp_path("farewell", "folder");
+        std::fs::create_dir(&directory).unwrap();
+        let mut effects = SoundEffects::with_system_player(&directory, count_event_tone);
+        effects.set_enabled(false);
+        effects
+            .play_bye()
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        effects.set_enabled(true);
+        effects
+            .play_bye()
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        std::fs::create_dir(directory.join("Bye")).unwrap();
+        std::fs::write(directory.join("Bye/invalid.wav"), b"invalid").unwrap();
+        effects
+            .play_bye()
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        assert!(effects.try_error().is_some());
+        drop(effects);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn event_sounds_use_their_own_folders_and_missing_files_are_silent() {
+        let directory = temp_path("event-sounds", "folder");
+        std::fs::create_dir(&directory).unwrap();
+        EVENT_SYSTEM_TONES.store(0, Ordering::Relaxed);
+        let mut effects = SoundEffects::with_system_player(&directory, count_event_tone);
+        let events = [
+            (SoundEvent::Good, "Good"),
+            (SoundEvent::Bad, "Bad"),
+            (SoundEvent::Laugh, "Laugh"),
+            (SoundEvent::Hello, "Hello"),
+            (SoundEvent::Bye, "Bye"),
+        ];
+        for (event, _) in events {
+            effects.play(event);
+        }
+        effects.play(SoundEvent::Pause);
+        wait_for_count(&EVENT_SYSTEM_TONES, 1);
+        assert_eq!(EVENT_SYSTEM_TONES.load(Ordering::Relaxed), 1);
+
+        for (event, folder) in events {
+            let event_dir = directory.join(folder);
+            std::fs::create_dir(&event_dir).unwrap();
+            let file = event_dir.join("effect.wav");
+            std::fs::write(&file, b"invalid wave").unwrap();
+            effects.play(event);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                if let Some(error) = effects.try_error() {
+                    assert!(error.contains(&file.display().to_string()), "{error}");
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "sound was not selected"
+                );
+                thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        drop(effects);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn start_sound_uses_separate_folder_and_falls_back_when_empty() {
+        let directory = temp_path("start-sound", "folder");
+        std::fs::create_dir(&directory).unwrap();
+        START_SYSTEM_TONES.store(0, Ordering::Relaxed);
+        let mut effects = SoundEffects::with_system_player(&directory, fake_start_tone);
+        effects.play(SoundEvent::Start);
+        wait_for_count(&START_SYSTEM_TONES, 1);
+        let start = directory.join("Start");
+        std::fs::create_dir(&start).unwrap();
+        std::fs::write(start.join("readme.txt"), b"unsupported").unwrap();
+        effects.play(SoundEvent::Start);
+        wait_for_count(&START_SYSTEM_TONES, 2);
+        let first = start.join("first.wav");
+        let second = start.join("second.mp3");
+        std::fs::write(&first, b"invalid wave").unwrap();
+        std::fs::write(&second, b"invalid mp3").unwrap();
+        for expected in [&first, &second] {
+            effects.play(SoundEvent::Start);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                if let Some(error) = effects.try_error() {
+                    assert!(error.contains(&expected.display().to_string()), "{error}");
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "sound was not selected"
+                );
+                thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        assert_eq!(START_SYSTEM_TONES.load(Ordering::Relaxed), 2);
+        drop(effects);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn event_subdirectories_do_not_suppress_error_fallback() {
+        let directory = temp_path("sound-categories", "folder");
+        std::fs::create_dir(&directory).unwrap();
+        for folder in [
+            "Start",
+            "Good",
+            "Bad",
+            "Laugh",
+            "Hello",
+            "Bye",
+            "Unassigned",
+        ] {
+            std::fs::create_dir(directory.join(folder)).unwrap();
+        }
+        let (files, fallback) = load_sound_files(&directory);
+        assert!(files.unwrap().is_empty());
+        assert!(fallback);
+        std::fs::write(directory.join("readme.txt"), b"unsupported").unwrap();
+        let (files, fallback) = load_sound_files(&directory);
+        assert!(files.unwrap().is_empty());
+        assert!(!fallback);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     fn record_system_tone_thread(_: SoundEvent) {
@@ -612,14 +857,20 @@ pub enum SoundEvent {
     Error,
     Start,
     Pause,
+    Good,
+    Bad,
+    Laugh,
+    Hello,
+    Bye,
 }
 
 /// Cached user sound effects from a `Sound` directory.
 ///
-/// `Error` uses supported WAV/MP3 files in round-robin order. The system tone
-/// is used only when the directory was read successfully and is physically
-/// empty. Unsupported entries suppress fallback. A directory read error is
-/// retained and suppresses fallback, since treating it as empty would be wrong.
+/// `Error` uses supported WAV/MP3 files in round-robin order. `Start` uses
+/// files from the `Start` subdirectory, or the system tone when none exist.
+/// The error system tone is used only when the directory was read successfully
+/// and contains no entries other than the supported event subdirectories.
+/// Unsupported entries and directory read errors suppress fallback.
 pub struct SoundEffects {
     service: SoundService,
     directory: PathBuf,
@@ -667,13 +918,41 @@ impl SoundEffects {
         self.service.set_volume(self.volume)
     }
 
-    /// Play an event. User files currently replace the error tone; start and
-    /// pause continue to use their standard system tones.
+    /// Play a farewell without blocking the caller and signal when it finishes.
+    pub fn play_bye(&mut self) -> Receiver<()> {
+        let (finished, receiver) = mpsc::channel();
+        if !self.enabled || self.volume == 0.0 {
+            let _ = finished.send(());
+        } else {
+            let _ = self.service.commands.send(Command::PlayBye {
+                directory: self.directory.join("Bye"),
+                finished,
+            });
+        }
+        receiver
+    }
+
+    /// Play user error and start sounds where available; pause uses the system tone.
     pub fn play(&mut self, event: SoundEvent) {
         if !self.enabled || self.volume == 0.0 {
             return;
         }
-        if event != SoundEvent::Error {
+        let directory = match event {
+            SoundEvent::Start => Some("Start"),
+            SoundEvent::Good => Some("Good"),
+            SoundEvent::Bad => Some("Bad"),
+            SoundEvent::Laugh => Some("Laugh"),
+            SoundEvent::Hello => Some("Hello"),
+            SoundEvent::Bye => Some("Bye"),
+            SoundEvent::Error | SoundEvent::Pause => None,
+        };
+        if let Some(directory) = directory {
+            let _ =
+                self.service
+                    .play_event(self.directory.join(directory), event, self.system_player);
+            return;
+        }
+        if event == SoundEvent::Pause {
             let _ = self.service.system_tone(event, self.system_player);
             return;
         }
@@ -717,7 +996,23 @@ fn load_sound_files(directory: &Path) -> (Result<Vec<PathBuf>, String>, bool) {
     });
     let fallback_allowed = match &files {
         Ok(files) if files.is_empty() => std::fs::read_dir(directory)
-            .map(|mut entries| entries.next().is_none())
+            .map(|mut entries| {
+                entries.all(|entry| {
+                    let Ok(entry) = entry else { return false };
+                    entry.file_type().is_ok_and(|kind| kind.is_dir())
+                        && [
+                            "Start",
+                            "Good",
+                            "Bad",
+                            "Laugh",
+                            "Hello",
+                            "Bye",
+                            "Unassigned",
+                        ]
+                        .iter()
+                        .any(|name| entry.file_name().eq_ignore_ascii_case(name))
+                })
+            })
             .unwrap_or(false),
         _ => false,
     };
@@ -770,6 +1065,11 @@ mod windows {
             SoundEvent::Error => MB_ICONHAND,
             SoundEvent::Start => MB_ICONASTERISK,
             SoundEvent::Pause => MB_ICONEXCLAMATION,
+            SoundEvent::Good
+            | SoundEvent::Bad
+            | SoundEvent::Laugh
+            | SoundEvent::Hello
+            | SoundEvent::Bye => return,
         };
 
         // SAFETY: MessageBeep accepts any u32 tone selector and has no pointer arguments.
